@@ -171,10 +171,24 @@ function Get-IpAndGateway {
     $ip = ""
     $gw = ""
     try {
-        $cfg = Get-NetIPConfiguration -InterfaceAlias $Iface -ErrorAction SilentlyContinue
-        if ($cfg) {
-            if ($cfg.IPv4Address) { $ip = [string]$cfg.IPv4Address[0].IPAddress }
-            if ($cfg.IPv4DefaultGateway) { $gw = [string]$cfg.IPv4DefaultGateway[0].NextHop }
+        # Zero-leak replacement for PowerShell 5.1's leaky Get-NetIPConfiguration CDXML cmdlet
+        $nics = [System.Net.NetworkInformation.NetworkInterface]::GetAllNetworkInterfaces()
+        foreach ($nic in $nics) {
+            if ($nic.Name -ne $Iface) { continue }
+            $props = $nic.GetIPProperties()
+            foreach ($ua in $props.UnicastAddresses) {
+                if ($ua.Address -and $ua.Address.AddressFamily -eq [System.Net.Sockets.AddressFamily]::InterNetwork) {
+                    $ip = $ua.Address.ToString()
+                    break
+                }
+            }
+            foreach ($gwa in $props.GatewayAddresses) {
+                if ($gwa.Address -and $gwa.Address.AddressFamily -eq [System.Net.Sockets.AddressFamily]::InterNetwork) {
+                    $gs = $gwa.Address.ToString()
+                    if ($gs -ne "0.0.0.0") { $gw = $gs; break }
+                }
+            }
+            break
         }
     } catch {}
     return [pscustomobject]@{ ip = $ip; gateway = $gw }
@@ -194,13 +208,14 @@ function Invoke-HttpRawGet {
     $req.ReadWriteTimeout = $TimeoutMs
     $req.AllowAutoRedirect = $false
     $req.KeepAlive = $false
-    $req.UserAgent = "RVCE-AlwaysOn-Watchdog/1.0"
+    $req.Proxy = $null
+    $req.UserAgent = "RVCE-AlwaysOn-Watchdog/2.0"
     $resp = $null
+    $sr = $null
     try {
         $resp = $req.GetResponse()
         $sr = New-Object System.IO.StreamReader($resp.GetResponseStream())
         $body = $sr.ReadToEnd()
-        $sr.Close()
         return [pscustomobject]@{
             ok         = $true
             statusCode = [int]$resp.StatusCode
@@ -212,18 +227,20 @@ function Invoke-HttpRawGet {
         $wex = $_.Exception
         if ($wex.Response) {
             $httpResp = $wex.Response
-            $sr = New-Object System.IO.StreamReader($httpResp.GetResponseStream())
-            $body = $sr.ReadToEnd()
-            $sr.Close()
-            $code = [int]$httpResp.StatusCode
-            $loc = [string]$httpResp.Headers["Location"]
-            $httpResp.Close()
-            return [pscustomobject]@{
-                ok         = $true
-                statusCode = $code
-                location   = $loc
-                body       = $body
-                error      = ""
+            try {
+                $sr2 = New-Object System.IO.StreamReader($httpResp.GetResponseStream())
+                try { $body = $sr2.ReadToEnd() } finally { $sr2.Dispose() }
+                $code = [int]$httpResp.StatusCode
+                $loc = [string]$httpResp.Headers["Location"]
+                return [pscustomobject]@{
+                    ok         = $true
+                    statusCode = $code
+                    location   = $loc
+                    body       = $body
+                    error      = ""
+                }
+            } finally {
+                $httpResp.Dispose()
             }
         }
         return [pscustomobject]@{
@@ -242,7 +259,8 @@ function Invoke-HttpRawGet {
             error      = $_.Exception.Message
         }
     } finally {
-        if ($resp) { $resp.Close() }
+        if ($sr) { $sr.Dispose() }
+        if ($resp) { $resp.Dispose() }
     }
 }
 

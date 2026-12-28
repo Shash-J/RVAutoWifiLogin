@@ -1,13 +1,36 @@
-<# : batch-launcher
 @echo off
 setlocal
-title RVCE Always-On Guard [Starting... Close this window to return to normal Wi-Fi]
+title RVCE Always-On Guard v2.0 [Low-RAM / Low-Battery Engine]
 color 0A
+
+set "RVCE_VER=2.0.0"
+set "RVCE_DIR=%LOCALAPPDATA%\RVCEAlwaysOn"
+set "RVCE_EXE=%RVCE_DIR%\rvce_guard.exe"
+set "RVCE_VER_FILE=%RVCE_DIR%\rvce_guard.ver"
 set "RVCE_BAT_PATH=%~f0"
-set "RVCE_BAT_ARGS=%*"
-powershell.exe -NoProfile -ExecutionPolicy Bypass -Command "$raw=[IO.File]::ReadAllText($env:RVCE_BAT_PATH,[Text.Encoding]::UTF8); $sb=[scriptblock]::Create($raw); & $sb"
+
+if not exist "%RVCE_DIR%" mkdir "%RVCE_DIR%" >nul 2>&1
+
+set "NEED_BUILD=1"
+if exist "%RVCE_EXE%" if exist "%RVCE_VER_FILE%" (
+    set /p CURR_VER=<"%RVCE_VER_FILE%"
+)
+if defined CURR_VER if "%CURR_VER%"=="%RVCE_VER%" set "NEED_BUILD=0"
+
+if "%NEED_BUILD%"=="1" (
+    echo [BUILD] Compiling lightweight native rvce_guard.exe v%RVCE_VER% ^(one-time, ~1s^)...
+    powershell.exe -NoProfile -ExecutionPolicy Bypass -Command "$ErrorActionPreference='Stop'; $dir=$env:RVCE_DIR; $cs=Join-Path $dir 'rvce_guard.cs'; $exe=$env:RVCE_EXE; $vf=$env:RVCE_VER_FILE; $csc=Join-Path $env:WINDIR 'Microsoft.NET\Framework64\v4.0.30319\csc.exe'; if(-not (Test-Path $csc)){$csc=Join-Path $env:WINDIR 'Microsoft.NET\Framework\v4.0.30319\csc.exe'}; $raw=[IO.File]::ReadAllText($env:RVCE_BAT_PATH,[Text.Encoding]::UTF8); $m1='// RVCE_'+'CS_BEGIN'; $m2='// RVCE_'+'CS_END'; $i1=$raw.IndexOf($m1); $i2=$raw.LastIndexOf($m2); if($i1 -lt 0 -or $i2 -le $i1){throw 'Embedded C# source markers missing'}; $src=$raw.Substring($i1+$m1.Length,$i2-$i1-$m1.Length); [IO.File]::WriteAllText($cs,$src,(New-Object Text.UTF8Encoding($false))); $tmpExe=$exe+'.new'; & $csc /nologo /optimize+ /target:exe /r:System.dll /r:System.Xml.dll /r:System.Security.dll /out:$tmpExe $cs; if($LASTEXITCODE -ne 0){throw 'csc compile failed'}; Remove-Item $cs -Force -ErrorAction SilentlyContinue; Move-Item $tmpExe $exe -Force; [IO.File]::WriteAllText($vf,$env:RVCE_VER,(New-Object Text.ASCIIEncoding))"
+    if errorlevel 1 (
+        echo [ERROR] Failed to compile rvce_guard.exe. Make sure .NET Framework 4.x is present.
+        if /I not "%~1"=="--selftest" if /I not "%~1"=="--status" if /I not "%~1"=="--soak" pause
+        exit /b 1
+    )
+)
+
+"%RVCE_EXE%" %*
 set "RVCE_EXIT=%ERRORLEVEL%"
-if /I not "%~1"=="--selftest" if /I not "%~1"=="--status" (
+
+if /I not "%~1"=="--selftest" if /I not "%~1"=="--status" if /I not "%~1"=="--soak" (
     echo.
     echo ============================================================================
     echo   RVCE Always-On Guard stopped. Your Wi-Fi and sleep are back to NORMAL.
@@ -15,673 +38,1546 @@ if /I not "%~1"=="--selftest" if /I not "%~1"=="--status" (
     pause
 )
 exit /b %RVCE_EXIT%
-#>
 
-# ==============================================================================
-#  RVCE Always-On Guard (Single-File Self-Contained Edition)
-#  - Double-click from ANY network: connects to RVCE + authenticates Sophos
-#  - Keeps PC awake while THIS black window is open (screen can still turn off)
-#  - Disables QuickEdit so clicking inside the window never freezes the loop
-#  - Close window (X or Ctrl+C) anytime -> instantly returns to normal Wi-Fi
-#  - Zero Scheduled Tasks, zero permanent Wi-Fi/power changes, zero plaintext passwords
-# ==============================================================================
-
-$ErrorActionPreference = "Stop"
-[Net.ServicePointManager]::SecurityProtocol = [Net.SecurityProtocolType]::Tls12
-
-# --- Config ---
-$TargetSsid          = "RVCE"
-$InterfaceName       = "Wi-Fi"
-$PortalBaseUrl       = "https://rvce-fw.rvce.edu.in:8090"
-$LoopTickSeconds     = 15
-$ProbeEverySeconds   = 30
-$LiveEverySeconds    = 120   # Sophos liveReqTimeInJS = 180s
-$DhcpRenewCooldownS  = 180
-$MaxLogBytes         = 1048576
-$BackoffSeconds      = @(15, 30, 60, 120, 180)
-
-$AppDir    = Join-Path $env:LOCALAPPDATA "RVCEAlwaysOn"
-$CredsPath = Join-Path $AppDir "creds.xml"
-$LogPath   = Join-Path $AppDir "session_guard.log"
-
-$PermanentAuthRegex = '(?i)invalid\s+(user\s*name|user|pass\s*word|pass|cred)|incorrect\s+(user\s*name|user|pass\s*word|pass|cred)|wrong\s+(user\s*name|user|pass\s*word|pass|cred)|bad\s+password|authentication\s+failed|login\s+failed|account\s+(is\s+|has\s+been\s+|was\s+)?(disabled|locked|expired|suspended)|not\s+registered|access\s+denied'
-$TransientAuthRegex = '(?i)maximum\s+login\s+limit|limit\s+reached|already\s+logged\s+in|too\s+many\s+(sessions|requests|attempts|logins)|try\s+again|server\s+(busy|error|unavailable)|timed?\s*out|temporary|please\s+wait|network\s+error'
-
-# Parse CLI flags forwarded by batch wrapper
-$ArgLine     = if ($env:RVCE_BAT_ARGS) { $env:RVCE_BAT_ARGS.Trim() } else { "" }
-$IsSelfTest  = $ArgLine -match '(?i)(^|\s)--selftest(\s|$)'
-$IsStatus    = $ArgLine -match '(?i)(^|\s)--status(\s|$)'
-$ForceReset  = $ArgLine -match '(?i)(^|\s)--reset-creds(\s|$)'
-
-# --- Win32 Interop: Keep-Awake + Disable Console QuickEdit Freeze ---
-Add-Type -TypeDefinition @"
+// RVCE_CS_BEGIN
 using System;
+using System.Diagnostics;
+using System.IO;
+using System.Net;
+using System.Net.NetworkInformation;
+using System.Net.Sockets;
 using System.Runtime.InteropServices;
+using System.Security;
+using System.Security.AccessControl;
+using System.Security.Cryptography;
+using System.Security.Principal;
+using System.Text;
+using System.Text.RegularExpressions;
+using System.Threading;
+using System.Xml;
 
-public static class RvceWin32 {
-    public const uint ES_CONTINUOUS      = 0x80000000;
-    public const uint ES_SYSTEM_REQUIRED = 0x00000001;
+namespace RvceAlwaysOn
+{
+    public sealed class CredData
+    {
+        public string UserName;
+        public byte[] ProtectedPassword;
+    }
 
-    private const int  STD_INPUT_HANDLE       = -10;
-    private const uint ENABLE_QUICK_EDIT_MODE = 0x0040;
-    private const uint ENABLE_EXTENDED_FLAGS  = 0x0080;
+    public sealed class WlanInfo
+    {
+        public bool Present;
+        public Guid InterfaceGuid;
+        public int State; // WlanInterfaceState
+        public string StateName = "disconnected";
+        public string Ssid = "";
+        public int Signal;
+        public string Band = "";
+    }
 
-    [DllImport("kernel32.dll", SetLastError = true)]
-    public static extern uint SetThreadExecutionState(uint esFlags);
+    public sealed class IpInfo
+    {
+        public string Ip = "";
+        public string Gateway = "";
+    }
 
-    [DllImport("kernel32.dll", SetLastError = true)]
-    private static extern IntPtr GetStdHandle(int nStdHandle);
+    public sealed class HttpRawResult
+    {
+        public bool Ok;
+        public int StatusCode;
+        public string Body = "";
+        public string Error = "";
+    }
 
-    [DllImport("kernel32.dll", SetLastError = true)]
-    private static extern bool GetConsoleMode(IntPtr hConsoleHandle, out uint lpMode);
+    public sealed class ProbeResult
+    {
+        public string Status = "OFFLINE";
+        public string Detail = "";
+    }
 
-    [DllImport("kernel32.dll", SetLastError = true)]
-    private static extern bool SetConsoleMode(IntPtr hConsoleHandle, uint dwMode);
+    public sealed class LiveResult
+    {
+        public bool Ok;
+        public string Ack = "error";
+        public string Message = "";
+    }
 
-    public static bool DisableQuickEdit() {
-        try {
-            IntPtr hIn = GetStdHandle(STD_INPUT_HANDLE);
-            uint mode;
-            if (!GetConsoleMode(hIn, out mode)) return false;
-            mode &= ~ENABLE_QUICK_EDIT_MODE;
-            mode |= ENABLE_EXTENDED_FLAGS;
-            return SetConsoleMode(hIn, mode);
-        } catch {
-            return false;
+    public sealed class LoginResult
+    {
+        public bool Ok;
+        public string Status = "ERROR";
+        public string Message = "";
+    }
+
+    internal static class NativeMethods
+    {
+        public const uint ES_CONTINUOUS = 0x80000000;
+        public const uint ES_SYSTEM_REQUIRED = 0x00000001;
+
+        public const int STD_INPUT_HANDLE = -10;
+        public const uint ENABLE_QUICK_EDIT_MODE = 0x0040;
+        public const uint ENABLE_EXTENDED_FLAGS = 0x0080;
+
+        public const uint WLAN_INTF_OPCODE_CURRENT_CONNECTION = 7;
+        public const uint WLAN_INTF_OPCODE_CHANNEL_NUMBER = 8;
+
+        public const int WLAN_STATE_NOT_READY = 0;
+        public const int WLAN_STATE_CONNECTED = 1;
+        public const int WLAN_STATE_DISCONNECTED = 4;
+        public const int WLAN_STATE_ASSOCIATING = 5;
+        public const int WLAN_STATE_DISCOVERING = 6;
+        public const int WLAN_STATE_AUTHENTICATING = 7;
+
+        public delegate bool ConsoleCtrlDelegate(int ctrlType);
+
+        [StructLayout(LayoutKind.Sequential)]
+        public struct SYSTEM_POWER_STATUS
+        {
+            public byte ACLineStatus;        // 0=Battery, 1=AC, 255=Unknown
+            public byte BatteryFlag;
+            public byte BatteryLifePercent;  // 0..100, 255=Unknown
+            public byte SystemStatusFlag;
+            public int BatteryLifeTime;
+            public int BatteryFullLifeTime;
+        }
+
+        [StructLayout(LayoutKind.Sequential, CharSet = CharSet.Unicode)]
+        public struct WLAN_INTERFACE_INFO
+        {
+            public Guid InterfaceGuid;
+            [MarshalAs(UnmanagedType.ByValTStr, SizeConst = 256)]
+            public string strInterfaceDescription;
+            public int isState;
+        }
+
+        [StructLayout(LayoutKind.Sequential)]
+        public struct DOT11_SSID
+        {
+            public uint uSSIDLength;
+            [MarshalAs(UnmanagedType.ByValArray, SizeConst = 32)]
+            public byte[] ucSSID;
+        }
+
+        [StructLayout(LayoutKind.Sequential)]
+        public struct WLAN_ASSOCIATION_ATTRIBUTES
+        {
+            public DOT11_SSID dot11Ssid;
+            public uint dot11BssType;
+            [MarshalAs(UnmanagedType.ByValArray, SizeConst = 6)]
+            public byte[] dot11Bssid;
+            public uint dot11PhyType;
+            public uint uDot11PhyIndex;
+            public uint wlanSignalQuality;
+            public uint ulRxRate;
+            public uint ulTxRate;
+        }
+
+        [StructLayout(LayoutKind.Sequential)]
+        public struct WLAN_SECURITY_ATTRIBUTES
+        {
+            public int bSecurityEnabled;
+            public int bOneXEnabled;
+            public uint dot11AuthAlgorithm;
+            public uint dot11CipherAlgorithm;
+        }
+
+        [StructLayout(LayoutKind.Sequential, CharSet = CharSet.Unicode)]
+        public struct WLAN_CONNECTION_ATTRIBUTES
+        {
+            public int isState;
+            public int wlanConnectionMode;
+            [MarshalAs(UnmanagedType.ByValTStr, SizeConst = 256)]
+            public string strProfileName;
+            public WLAN_ASSOCIATION_ATTRIBUTES wlanAssociationAttributes;
+            public WLAN_SECURITY_ATTRIBUTES wlanSecurityAttributes;
+        }
+
+        [StructLayout(LayoutKind.Sequential, CharSet = CharSet.Unicode)]
+        public struct WLAN_AVAILABLE_NETWORK
+        {
+            [MarshalAs(UnmanagedType.ByValTStr, SizeConst = 256)]
+            public string strProfileName;
+            public DOT11_SSID dot11Ssid;
+            public uint dot11BssType;
+            public uint uNumberOfBssids;
+            public int bNetworkConnectable;
+            public uint wlanNotConnectableReason;
+            public uint uNumberOfPhyTypes;
+            [MarshalAs(UnmanagedType.ByValArray, SizeConst = 8)]
+            public uint[] dot11PhyTypes;
+            public int bMorePhyTypes;
+            public uint wlanSignalQuality;
+            public int bSecurityEnabled;
+            public uint dot11DefaultAuthAlgorithm;
+            public uint dot11DefaultCipherAlgorithm;
+            public uint dwFlags;
+            public uint dwReserved;
+        }
+
+        [StructLayout(LayoutKind.Sequential)]
+        public struct WLAN_CONNECTION_PARAMETERS
+        {
+            public int wlanConnectionMode;
+            [MarshalAs(UnmanagedType.LPWStr)]
+            public string strProfile;
+            public IntPtr pDot11Ssid;
+            public IntPtr pDesiredBssidList;
+            public int dot11BssType;
+            public uint dwFlags;
+        }
+
+        [DllImport("kernel32.dll", SetLastError = true)]
+        public static extern uint SetThreadExecutionState(uint esFlags);
+
+        [DllImport("kernel32.dll", SetLastError = true)]
+        public static extern IntPtr GetStdHandle(int nStdHandle);
+
+        [DllImport("kernel32.dll", SetLastError = true)]
+        public static extern bool GetConsoleMode(IntPtr hConsoleHandle, out uint lpMode);
+
+        [DllImport("kernel32.dll", SetLastError = true)]
+        public static extern bool SetConsoleMode(IntPtr hConsoleHandle, uint dwMode);
+
+        [DllImport("kernel32.dll", SetLastError = true)]
+        public static extern bool SetConsoleCtrlHandler(ConsoleCtrlDelegate handler, bool add);
+
+        [DllImport("kernel32.dll", SetLastError = true)]
+        public static extern bool GetSystemPowerStatus(out SYSTEM_POWER_STATUS sps);
+
+        [DllImport("wlanapi.dll")]
+        public static extern uint WlanOpenHandle(uint dwClientVersion, IntPtr pReserved, out uint pdwNegotiatedVersion, out IntPtr phClientHandle);
+
+        [DllImport("wlanapi.dll")]
+        public static extern uint WlanCloseHandle(IntPtr hClientHandle, IntPtr pReserved);
+
+        [DllImport("wlanapi.dll")]
+        public static extern void WlanFreeMemory(IntPtr pMemory);
+
+        [DllImport("wlanapi.dll")]
+        public static extern uint WlanEnumInterfaces(IntPtr hClientHandle, IntPtr pReserved, out IntPtr ppInterfaceList);
+
+        [DllImport("wlanapi.dll")]
+        public static extern uint WlanQueryInterface(
+            IntPtr hClientHandle,
+            ref Guid pInterfaceGuid,
+            uint opCode,
+            IntPtr pReserved,
+            out uint pdwDataSize,
+            out IntPtr ppData,
+            out uint pWlanOpcodeValueType);
+
+        [DllImport("wlanapi.dll")]
+        public static extern uint WlanGetAvailableNetworkList(
+            IntPtr hClientHandle,
+            ref Guid pInterfaceGuid,
+            uint dwFlags,
+            IntPtr pReserved,
+            out IntPtr ppAvailableNetworkList);
+
+        [DllImport("wlanapi.dll")]
+        public static extern uint WlanConnect(
+            IntPtr hClientHandle,
+            ref Guid pInterfaceGuid,
+            ref WLAN_CONNECTION_PARAMETERS pConnectionParameters,
+            IntPtr pReserved);
+
+        [DllImport("wlanapi.dll")]
+        public static extern uint WlanGetProfile(
+            IntPtr hClientHandle,
+            ref Guid pInterfaceGuid,
+            [MarshalAs(UnmanagedType.LPWStr)] string strProfileName,
+            IntPtr pReserved,
+            out IntPtr pstrProfileXml,
+            ref uint pdwFlags,
+            out uint pdwGrantedAccess);
+
+        [DllImport("dnsapi.dll", EntryPoint = "DnsFlushResolverCache")]
+        public static extern uint DnsFlushResolverCache();
+
+        public static bool DisableQuickEdit()
+        {
+            try
+            {
+                IntPtr hIn = GetStdHandle(STD_INPUT_HANDLE);
+                uint mode;
+                if (!GetConsoleMode(hIn, out mode)) return false;
+                mode &= ~ENABLE_QUICK_EDIT_MODE;
+                mode |= ENABLE_EXTENDED_FLAGS;
+                return SetConsoleMode(hIn, mode);
+            }
+            catch
+            {
+                return false;
+            }
         }
     }
-}
-"@ -ErrorAction Stop
 
-# --- Helpers ---
-function Ensure-AppDir {
-    if (-not (Test-Path $AppDir)) {
-        New-Item -ItemType Directory -Path $AppDir -Force | Out-Null
-    }
-    try {
-        $me = [System.Security.Principal.WindowsIdentity]::GetCurrent().Name
-        & icacls $AppDir /inheritance:r /grant:r "${me}:(OI)(CI)F" 2>&1 | Out-Null
-    } catch {}
-}
+    public static class GuardCore
+    {
+        public const string TargetSsid = "RVCE";
+        public const string InterfaceName = "Wi-Fi";
+        public const string PortalBaseUrl = "https://rvce-fw.rvce.edu.in:8090";
+        private const int MaxLogBytes = 1048576;
+        private const int MaxHttpBytes = 65536;
+        private static readonly int[] BackoffSeconds = { 15, 30, 60, 120, 180 };
 
-function Write-GuardLog {
-    param([string]$Level, [string]$Message, [string]$Color = "Gray", [switch]$Silent)
-    $ts = (Get-Date).ToString("yyyy-MM-dd HH:mm:ss")
-    $shortTs = (Get-Date).ToString("HH:mm:ss")
-    $line = "[$ts] [$Level] $Message"
-    try {
-        if (-not (Test-Path $AppDir)) { New-Item -ItemType Directory -Path $AppDir -Force | Out-Null }
-        if ((Test-Path $LogPath) -and ((Get-Item $LogPath).Length -gt $MaxLogBytes)) {
-            $rot = "$LogPath.1"
-            if (Test-Path $rot) { Remove-Item $rot -Force }
-            Move-Item $LogPath $rot -Force
+        private static readonly Regex PermanentAuthRegex = new Regex(
+            @"invalid\s+(user\s*name|user|pass\s*word|pass|cred)|incorrect\s+(user\s*name|user|pass\s*word|pass|cred)|wrong\s+(user\s*name|user|pass\s*word|pass|cred)|bad\s+password|authentication\s+failed|login\s+failed|account\s+(is\s+|has\s+been\s+|was\s+)?(disabled|locked|expired|suspended)|not\s+registered|access\s+denied",
+            RegexOptions.IgnoreCase | RegexOptions.Compiled);
+
+        private static readonly Regex TransientAuthRegex = new Regex(
+            @"maximum\s+login\s+limit|limit\s+reached|already\s+logged\s+in|too\s+many\s+(sessions|requests|attempts|logins)|try\s+again|server\s+(busy|error|unavailable)|timed?\s*out|temporary|please\s+wait|network\s+error",
+            RegexOptions.IgnoreCase | RegexOptions.Compiled);
+
+        private static readonly UTF8Encoding Utf8NoBom = new UTF8Encoding(false);
+        private static readonly object LogLock = new object();
+
+        public static string AppDir = Path.Combine(
+            Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData),
+            "RVCEAlwaysOn");
+        public static string CredsPath { get { return Path.Combine(AppDir, "creds.xml"); } }
+        public static string LogPath { get { return Path.Combine(AppDir, "session_guard.log"); } }
+
+        private static readonly ManualResetEvent WakeEvent = new ManualResetEvent(false);
+        private static volatile bool _stopRequested = false;
+        private static NativeMethods.ConsoleCtrlDelegate _ctrlHandler; // Rooted to avoid GC
+        private static IntPtr _wlanHandle = IntPtr.Zero;
+        private static readonly object WlanLock = new object();
+        private static bool _keepAwakeOn = false;
+        private static NetworkAvailabilityChangedEventHandler _netAvailHandler;
+        private static NetworkAddressChangedEventHandler _netAddrHandler;
+
+        public static void EnsureAppDir(string dirPath)
+        {
+            if (!Directory.Exists(dirPath))
+                Directory.CreateDirectory(dirPath);
+            try
+            {
+                string me = WindowsIdentity.GetCurrent().Name;
+                DirectorySecurity sec = new DirectorySecurity();
+                sec.SetAccessRuleProtection(true, false);
+                sec.AddAccessRule(new FileSystemAccessRule(
+                    me,
+                    FileSystemRights.FullControl,
+                    InheritanceFlags.ContainerInherit | InheritanceFlags.ObjectInherit,
+                    PropagationFlags.None,
+                    AccessControlType.Allow));
+                Directory.SetAccessControl(dirPath, sec);
+            }
+            catch { }
         }
-        $sw = New-Object System.IO.StreamWriter($LogPath, $true, [System.Text.Encoding]::UTF8)
-        $sw.WriteLine($line)
-        $sw.Flush()
-        $sw.Close()
-    } catch {}
-    if (-not $Silent) {
-        try {
-            Write-Host "[$shortTs] [$Level] $Message" -ForegroundColor $Color
-        } catch {
-            Write-Output "[$shortTs] [$Level] $Message"
-        }
-    }
-}
 
-function Set-GuardTitle {
-    param([string]$Text)
-    try { $Host.UI.RawUI.WindowTitle = $Text } catch {}
-}
-
-function Extract-XmlTagValue {
-    param([string]$XmlText, [string]$TagName)
-    if ([string]::IsNullOrWhiteSpace($XmlText)) { return "" }
-    try {
-        [xml]$doc = $XmlText
-        $nodes = $doc.GetElementsByTagName($TagName)
-        if ($nodes -and $nodes.Count -gt 0) {
-            return [string]$nodes[0].InnerText
-        }
-    } catch {}
-    $pattern = "<$TagName>\s*(?:<!\[CDATA\[([\s\S]*?)\]\]>|([\s\S]*?))\s*</$TagName>"
-    if ($XmlText -match $pattern) {
-        if ($null -ne $Matches[1] -and $Matches[1] -ne "") { return $Matches[1].Trim() }
-        if ($null -ne $Matches[2]) { return $Matches[2].Trim() }
-    }
-    return ""
-}
-
-function Classify-AuthMessage {
-    param([string]$Message)
-    if ([string]::IsNullOrWhiteSpace($Message)) { return "transient" }
-    if ($Message -match $TransientAuthRegex) { return "transient" }
-    if ($Message -match $PermanentAuthRegex) { return "permanent" }
-    return "transient"
-}
-
-function Get-DpapiCredentials {
-    if (-not (Test-Path $CredsPath)) { return $null }
-    try {
-        $cred = Import-Clixml -Path $CredsPath
-        if ($cred -and $cred.UserName -and $cred.Password) { return $cred }
-    } catch {
-        Write-GuardLog "WARN" "Could not decrypt creds.xml: $($_.Exception.Message)" "Yellow"
-    }
-    return $null
-}
-
-function Save-DpapiCredentialsInteractive {
-    Ensure-AppDir
-    Write-Host ""
-    Write-Host "  --- Sophos Portal Login Setup (Encrypted Locally via Windows DPAPI) ---" -ForegroundColor Cyan
-    Write-Host "  Saved strictly to: $CredsPath" -ForegroundColor DarkGray
-    Write-Host "  Only your Windows login can decrypt it. Never stored in plaintext." -ForegroundColor DarkGray
-    Write-Host ""
-    $user = ""
-    while ([string]::IsNullOrWhiteSpace($user)) {
-        $user = Read-Host "  Enter RVCE Sophos Username"
-    }
-    $secPass = Read-Host "  Enter RVCE Sophos Password (hidden)" -AsSecureString
-    while ($secPass.Length -eq 0) {
-        Write-Host "  Password cannot be empty." -ForegroundColor Yellow
-        $secPass = Read-Host "  Enter RVCE Sophos Password (hidden)" -AsSecureString
-    }
-    $cred = New-Object System.Management.Automation.PSCredential($user.Trim(), $secPass)
-    $cred | Export-Clixml -Path $CredsPath -Force
-    try {
-        $me = [System.Security.Principal.WindowsIdentity]::GetCurrent().Name
-        & icacls $CredsPath /inheritance:r /grant:r "${me}:F" 2>&1 | Out-Null
-    } catch {}
-    Write-Host "  [OK] Credentials encrypted & saved for $($cred.UserName)." -ForegroundColor Green
-    Write-Host ""
-    return $cred
-}
-
-function Get-WlanStatus {
-    $out = (& netsh wlan show interfaces) 2>&1 | Out-String
-    $res = [ordered]@{
-        present = ($out -notmatch 'There is no wireless interface')
-        state   = "disconnected"
-        ssid    = ""
-        bssid   = ""
-        signal  = ""
-        band    = ""
-    }
-    if ($out -match '(?m)^\s*State\s*:\s*(.+?)\s*$')    { $res.state  = $Matches[1].Trim().ToLower() }
-    if ($out -match '(?m)^\s*SSID\s*:\s*(.+?)\s*$')     { $res.ssid   = $Matches[1].Trim() }
-    if ($out -match '(?m)^\s*AP BSSID\s*:\s*(.+?)\s*$') { $res.bssid  = $Matches[1].Trim() }
-    elseif ($out -match '(?m)^\s*BSSID\s*:\s*(.+?)\s*$'){ $res.bssid  = $Matches[1].Trim() }
-    if ($out -match '(?m)^\s*Signal\s*:\s*(.+?)\s*$')   { $res.signal = $Matches[1].Trim() }
-    if ($out -match '(?m)^\s*Band\s*:\s*(.+?)\s*$')     { $res.band   = $Matches[1].Trim() }
-    return [pscustomobject]$res
-}
-
-function Test-SsidVisible {
-    param([string]$Ssid)
-    $out = (& netsh wlan show networks) 2>&1 | Out-String
-    $esc = [regex]::Escape($Ssid)
-    return ($out -match "(?m)^SSID\s+\d+\s*:\s*$esc\s*$")
-}
-
-function Test-WlanProfileExists {
-    param([string]$Ssid)
-    $out = (& netsh wlan show profiles) 2>&1 | Out-String
-    $esc = [regex]::Escape($Ssid)
-    return ($out -match "(?m):\s*$esc\s*$")
-}
-
-function Get-IpAndGateway {
-    $ip = ""
-    $gw = ""
-    try {
-        $cfg = Get-NetIPConfiguration -InterfaceAlias $InterfaceName -ErrorAction SilentlyContinue
-        if ($cfg) {
-            if ($cfg.IPv4Address)        { $ip = [string]$cfg.IPv4Address[0].IPAddress }
-            if ($cfg.IPv4DefaultGateway) { $gw = [string]$cfg.IPv4DefaultGateway[0].NextHop }
-        }
-    } catch {}
-    return [pscustomobject]@{ ip = $ip; gateway = $gw }
-}
-
-function Invoke-HttpRawGet {
-    param([string]$Url, [int]$TimeoutMs = 5000)
-    $req = [System.Net.HttpWebRequest]::Create($Url)
-    $req.Method = "GET"
-    $req.Timeout = $TimeoutMs
-    $req.ReadWriteTimeout = $TimeoutMs
-    $req.AllowAutoRedirect = $false
-    $req.KeepAlive = $false
-    $req.UserAgent = "RVCE-AlwaysOn-Bat/1.0"
-    $resp = $null
-    try {
-        $resp = $req.GetResponse()
-        $sr = New-Object System.IO.StreamReader($resp.GetResponseStream())
-        $body = $sr.ReadToEnd()
-        $sr.Close()
-        return [pscustomobject]@{ ok = $true; statusCode = [int]$resp.StatusCode; location = [string]$resp.Headers["Location"]; body = $body; error = "" }
-    } catch [System.Net.WebException] {
-        $wex = $_.Exception
-        if ($wex.Response) {
-            $hr = $wex.Response
-            $sr = New-Object System.IO.StreamReader($hr.GetResponseStream())
-            $body = $sr.ReadToEnd()
-            $sr.Close()
-            $code = [int]$hr.StatusCode
-            $loc  = [string]$hr.Headers["Location"]
-            $hr.Close()
-            return [pscustomobject]@{ ok = $true; statusCode = $code; location = $loc; body = $body; error = "" }
-        }
-        return [pscustomobject]@{ ok = $false; statusCode = 0; location = ""; body = ""; error = $wex.Message }
-    } catch {
-        return [pscustomobject]@{ ok = $false; statusCode = 0; location = ""; body = ""; error = $_.Exception.Message }
-    } finally {
-        if ($resp) { $resp.Close() }
-    }
-}
-
-function Test-InternetConnectivity {
-    $p1 = Invoke-HttpRawGet -Url "http://connectivitycheck.gstatic.com/generate_204" -TimeoutMs 5000
-    if ($p1.ok) {
-        if ($p1.statusCode -eq 204) {
-            return [pscustomobject]@{ status = "ONLINE"; detail = "gstatic 204 OK" }
-        }
-        if ($p1.statusCode -in @(301, 302, 303, 307, 308) -or ($p1.statusCode -eq 200 -and $p1.body.Length -gt 0)) {
-            return [pscustomobject]@{ status = "CAPTIVE_PORTAL"; detail = "gstatic intercepted (HTTP $($p1.statusCode))" }
-        }
-    }
-
-    $p2 = Invoke-HttpRawGet -Url "http://www.msftconnecttest.com/connecttest.txt" -TimeoutMs 5000
-    if ($p2.ok) {
-        if ($p2.statusCode -eq 200 -and $p2.body.Trim() -eq "Microsoft Connect Test") {
-            return [pscustomobject]@{ status = "ONLINE"; detail = "msftconnecttest OK" }
-        }
-        if ($p2.statusCode -in @(301, 302, 303, 307, 308) -or ($p2.statusCode -eq 200 -and $p2.body.Trim() -ne "Microsoft Connect Test")) {
-            return [pscustomobject]@{ status = "CAPTIVE_PORTAL"; detail = "msftconnecttest intercepted (HTTP $($p2.statusCode))" }
-        }
-    }
-
-    $err = if ($p1.error) { $p1.error } else { $p2.error }
-    return [pscustomobject]@{ status = "OFFLINE"; detail = "Probes unreachable ($err)" }
-}
-
-function Invoke-SophosLive {
-    param([string]$BaseUrl, [string]$Username)
-    $escapedLower = $Username.Replace("'", "''").ToLower()
-    $ts = [DateTimeOffset]::UtcNow.ToUnixTimeMilliseconds()
-    $url = "$BaseUrl/live?mode=192&username=$([System.Uri]::EscapeDataString($escapedLower))&a=$ts&producttype=0"
-    $resp = Invoke-HttpRawGet -Url $url -TimeoutMs 5000
-    if (-not $resp.ok -or $resp.statusCode -ne 200) {
-        return [pscustomobject]@{ ok = $false; ack = "error"; message = "HTTP $($resp.statusCode) $($resp.error)" }
-    }
-    $ack = (Extract-XmlTagValue -XmlText $resp.body -TagName "ack").Trim().ToLower()
-    $msg = (Extract-XmlTagValue -XmlText $resp.body -TagName "livemessage").Trim()
-    return [pscustomobject]@{ ok = $true; ack = $ack; message = $msg }
-}
-
-function Invoke-SophosLogin {
-    param([string]$BaseUrl, [System.Management.Automation.PSCredential]$Cred)
-    $escapedUser = $Cred.UserName.Replace("'", "''")
-    $bstr = [IntPtr]::Zero
-    try {
-        $bstr = [System.Runtime.InteropServices.Marshal]::SecureStringToBSTR($Cred.Password)
-        $plainPass = [System.Runtime.InteropServices.Marshal]::PtrToStringAuto($bstr)
-        $ts = [DateTimeOffset]::UtcNow.ToUnixTimeMilliseconds()
-        $body = "mode=191&username=$([System.Uri]::EscapeDataString($escapedUser))&password=$([System.Uri]::EscapeDataString($plainPass))&a=$ts&producttype=0"
-        $bytes = [System.Text.Encoding]::UTF8.GetBytes($body)
-
-        $req = [System.Net.HttpWebRequest]::Create("$BaseUrl/login.xml")
-        $req.Method = "POST"
-        $req.ContentType = "application/x-www-form-urlencoded"
-        $req.ContentLength = $bytes.Length
-        $req.Timeout = 7000
-        $req.ReadWriteTimeout = 7000
-        $req.KeepAlive = $false
-        $rs = $req.GetRequestStream()
-        $rs.Write($bytes, 0, $bytes.Length)
-        $rs.Close()
-
-        $resp = $req.GetResponse()
-        $sr = New-Object System.IO.StreamReader($resp.GetResponseStream())
-        $xml = $sr.ReadToEnd()
-        $sr.Close()
-        $resp.Close()
-
-        $status = (Extract-XmlTagValue -XmlText $xml -TagName "status").Trim().ToUpper()
-        $msg    = (Extract-XmlTagValue -XmlText $xml -TagName "message").Trim()
-        return [pscustomobject]@{ ok = $true; status = $status; message = $msg }
-    } catch {
-        return [pscustomobject]@{ ok = $false; status = "ERROR"; message = $_.Exception.Message }
-    } finally {
-        if ($bstr -ne [IntPtr]::Zero) {
-            [System.Runtime.InteropServices.Marshal]::ZeroFreeBSTR($bstr)
-        }
-        $plainPass = $null
-        $body = $null
-    }
-}
-
-function Open-EdgePortalFallback {
-    param([string]$BaseUrl)
-    $edgePath = "${env:ProgramFiles(x86)}\Microsoft\Edge\Application\msedge.exe"
-    if (-not (Test-Path $edgePath)) { $edgePath = "$env:ProgramFiles\Microsoft\Edge\Application\msedge.exe" }
-    if (Test-Path $edgePath) {
-        Start-Process -FilePath $edgePath -ArgumentList "$BaseUrl/httpclient.html" | Out-Null
-        Write-GuardLog "INFO" "Opened Edge to $BaseUrl/httpclient.html for interactive challenge." "Yellow"
-    }
-}
-
-# --- Read-Only Self-Test / Status Mode ---
-if ($IsSelfTest -or $IsStatus) {
-    $qeOk = [RvceWin32]::DisableQuickEdit()
-    $prevExec = [RvceWin32]::SetThreadExecutionState([RvceWin32]::ES_CONTINUOUS -bor [RvceWin32]::ES_SYSTEM_REQUIRED)
-    $keepAwakeOk = ($prevExec -ne 0)
-    [void][RvceWin32]::SetThreadExecutionState([RvceWin32]::ES_CONTINUOUS)
-
-    $wlan = Get-WlanStatus
-    $ipInfo = Get-IpAndGateway
-    $probe = Test-InternetConnectivity
-    $live = Invoke-SophosLive -BaseUrl $PortalBaseUrl -Username "__probe_check__"
-    $credSaved = Test-Path $CredsPath
-    $profileExists = Test-WlanProfileExists -Ssid $TargetSsid
-    $rvceVisible = ($wlan.ssid -eq $TargetSsid) -or (Test-SsidVisible -Ssid $TargetSsid)
-
-    Write-Output "SELFTEST | QuickEditDisabled=$qeOk | KeepAwakeAPI=$keepAwakeOk | WlanProfileRVCE=$profileExists | RvceVisible=$rvceVisible"
-    Write-Output "NETWORK  | State=$($wlan.state) | SSID=$($wlan.ssid) | Signal=$($wlan.signal) | Band=$($wlan.band) | IP=$($ipInfo.ip) | GW=$($ipInfo.gateway)"
-    Write-Output "PROBES   | Internet=$($probe.status) ($($probe.detail)) | SophosLiveAck=$($live.ack) | DpapiCredsSaved=$credSaved"
-    exit 0
-}
-
-# --- Single-Instance Mutex (prevents 2 black windows fighting each other) ---
-$createdNew = $false
-$mutex = New-Object System.Threading.Mutex($false, "Local\RVCE_AlwaysOn_Bat_Mutex", [ref]$createdNew)
-$hasHandle = $false
-$exitCode = 0
-
-try {
-    try {
-        $hasHandle = $mutex.WaitOne(0, $false)
-    } catch [System.Threading.AbandonedMutexException] {
-        $hasHandle = $true
-    }
-    if (-not $hasHandle) {
-        Write-Host ""
-        Write-Host "  [!] RVCE Always-On Guard is already running in another black window!" -ForegroundColor Yellow
-        Write-Host "  Close that window first if you want to restart." -ForegroundColor Gray
-        exit 0
-    }
-
-    # --- Activate Window Guardrails (released automatically when window closes!) ---
-    $qeDisabled = [RvceWin32]::DisableQuickEdit()
-    $execResult = [RvceWin32]::SetThreadExecutionState([RvceWin32]::ES_CONTINUOUS -bor [RvceWin32]::ES_SYSTEM_REQUIRED)
-    $keepAwakeActive = ($execResult -ne 0)
-
-    Clear-Host
-    Write-Host "============================================================================" -ForegroundColor Green
-    Write-Host "              RVCE ALWAYS-ON GUARD  [SESSION MODE ACTIVE]                   " -ForegroundColor Green
-    Write-Host "============================================================================" -ForegroundColor Green
-    Write-Host "  Target Wi-Fi   : $TargetSsid ($InterfaceName)  |  Portal: $PortalBaseUrl"
-    Write-Host "  Keep-Awake     : $keepAwakeActive (PC stays awake; screen can still sleep)"
-    Write-Host "  QuickEdit Lock : $qeDisabled (safe to click window without freezing)"
-    Write-Host "  Log File       : $LogPath"
-    Write-Host "----------------------------------------------------------------------------" -ForegroundColor DarkGray
-    Write-Host "  >> CLOSE THIS WINDOW (X or Ctrl+C) ANYTIME TO RETURN TO NORMAL WI-FI <<   " -ForegroundColor Yellow
-    Write-Host "============================================================================" -ForegroundColor Green
-    Write-Host ""
-
-    if (-not (Test-WlanProfileExists -Ssid $TargetSsid)) {
-        Write-GuardLog "WARN" "Windows Wi-Fi profile '$TargetSsid' not found yet. Connect to '$TargetSsid' once via Windows Wi-Fi tray first." "Yellow"
-    }
-
-    # --- Credentials Setup / Reuse ---
-    $cred = if ($ForceReset) { $null } else { Get-DpapiCredentials }
-    if ($cred) {
-        Write-Host "  Saved DPAPI credentials found for: $($cred.UserName)" -ForegroundColor Cyan
-        Write-Host "  Press [R] within 4 seconds to change username/password, or wait to start..." -ForegroundColor DarkGray
-        $deadline = (Get-Date).AddSeconds(4)
-        while ((Get-Date) -lt $deadline) {
-            try {
-                if ([Console]::KeyAvailable) {
-                    $k = [Console]::ReadKey($true)
-                    if ($k.Key -eq [ConsoleKey]::R) {
-                        $cred = Save-DpapiCredentialsInteractive
-                        break
-                    } else {
-                        break
+        public static void WriteLog(string logFile, string level, string message, ConsoleColor color, bool silent)
+        {
+            DateTime now = DateTime.Now;
+            string line = "[" + now.ToString("yyyy-MM-dd HH:mm:ss") + "] [" + level + "] " + message;
+            lock (LogLock)
+            {
+                try
+                {
+                    string dir = Path.GetDirectoryName(logFile);
+                    if (!string.IsNullOrEmpty(dir) && !Directory.Exists(dir))
+                        Directory.CreateDirectory(dir);
+                    FileInfo fi = new FileInfo(logFile);
+                    if (fi.Exists && fi.Length > MaxLogBytes)
+                    {
+                        string rot = logFile + ".1";
+                        if (File.Exists(rot)) File.Delete(rot);
+                        File.Move(logFile, rot);
+                    }
+                    using (FileStream fs = new FileStream(logFile, FileMode.Append, FileAccess.Write, FileShare.Read))
+                    using (StreamWriter sw = new StreamWriter(fs, Utf8NoBom))
+                    {
+                        sw.WriteLine(line);
+                        sw.Flush();
                     }
                 }
-            } catch { break }
-            Start-Sleep -Milliseconds 150
-        }
-    } else {
-        $cred = Save-DpapiCredentialsInteractive
-    }
-
-    Write-GuardLog "INFO" "Session Guard STARTED for '$($cred.UserName)' -> $TargetSsid (close window to return to normal Wi-Fi)." "Green"
-
-    # --- Main Self-Healing Loop ---
-    $lastProbeAt      = [DateTimeOffset]::MinValue
-    $lastLiveAt       = [DateTimeOffset]::MinValue
-    $lastDhcpRenewAt  = [DateTimeOffset]::MinValue
-    $lastEdgeOpenAt   = [DateTimeOffset]::MinValue
-    $lastHeartbeatAt  = [DateTimeOffset]::MinValue
-    $nextRetryAt      = [DateTimeOffset]::MinValue
-    $lastProbeStatus  = "INIT"
-    $lastProbeDetail  = ""
-    $lastLiveAck      = ""
-    $consecutiveL1    = 0
-    $consecutiveAuth  = 0
-    $reconnectCount   = 0
-    $authLockedOut    = $false
-    $startTime        = Get-Date
-    $forceProbeNow    = $true
-
-    while ($true) {
-        $now = [DateTimeOffset]::UtcNow
-        $wlan = Get-WlanStatus
-
-        # --- Layer 1: Wi-Fi Association ---
-        if (-not $wlan.present) {
-            Set-GuardTitle "[RVCE NO-WIFI] No wireless adapter | Close = Normal"
-            Write-GuardLog "WARN" "No wireless interface detected (Airplane mode or adapter disabled)." "Yellow"
-            Start-Sleep -Seconds $LoopTickSeconds
-            continue
-        }
-
-        $needConnect = $false
-        if ($wlan.state -in @("associating", "authenticating", "discovering")) {
-            Write-GuardLog "INFO" "Wi-Fi handshake in progress (state=$($wlan.state)). Waiting for Windows 802.1X..." "Cyan"
-            for ($w = 0; $w -lt 5; $w++) {
-                Start-Sleep -Seconds 2
-                $wlan = Get-WlanStatus
-                if ($wlan.state -eq "connected") { break }
+                catch { }
             }
-        }
-
-        if ($wlan.state -ne "connected") {
-            $needConnect = $true
-            Write-GuardLog "WARN" "Wi-Fi disconnected (state=$($wlan.state)). Connecting to '$TargetSsid'..." "Yellow"
-        } elseif ($wlan.ssid -ne $TargetSsid) {
-            if (Test-SsidVisible -Ssid $TargetSsid) {
-                $needConnect = $true
-                Write-GuardLog "WARN" "Currently on '$($wlan.ssid)' and '$TargetSsid' is visible. Switching to '$TargetSsid'..." "Yellow"
-            } else {
-                Set-GuardTitle "[RVCE SEARCHING] On '$($wlan.ssid)' (RVCE not in range) | Close = Normal"
-                Write-GuardLog "INFO" "On '$($wlan.ssid)'; '$TargetSsid' not broadcasting yet. Retrying in ${LoopTickSeconds}s..." "DarkYellow"
-                Start-Sleep -Seconds $LoopTickSeconds
-                continue
-            }
-        }
-
-        if ($needConnect) {
-            Set-GuardTitle "[RVCE CONNECTING...] Switching to $TargetSsid | Close = Normal"
-            & netsh wlan connect name="$TargetSsid" interface="$InterfaceName" 2>&1 | Out-Null
-            $ok = $false
-            for ($i = 0; $i -lt 6; $i++) {
-                Start-Sleep -Seconds 2
-                $wlan = Get-WlanStatus
-                if ($wlan.state -eq "connected" -and $wlan.ssid -eq $TargetSsid) {
-                    $ok = $true
-                    break
+            if (!silent)
+            {
+                try
+                {
+                    ConsoleColor prev = Console.ForegroundColor;
+                    Console.ForegroundColor = color;
+                    Console.WriteLine("[" + now.ToString("HH:mm:ss") + "] [" + level + "] " + message);
+                    Console.ForegroundColor = prev;
                 }
-            }
-            if ($ok) {
-                $consecutiveL1 = 0
-                $forceProbeNow = $true
-                & ipconfig /flushdns 2>&1 | Out-Null
-                Write-GuardLog "INFO" "Layer 1 CONNECTED to '$TargetSsid' (Signal=$($wlan.signal), Band=$($wlan.band)). DNS cache flushed." "Green"
-            } else {
-                $consecutiveL1++
-                Write-GuardLog "WARN" "Layer 1 connect to '$TargetSsid' failed (attempt #$consecutiveL1). Will retry in ${LoopTickSeconds}s." "Yellow"
-                if ($consecutiveL1 -eq 4) {
-                    Write-GuardLog "WARN" "Tip: If Windows PEAP/802.1X cache expired, click '$TargetSsid' once in Wi-Fi tray with Connect Automatically checked." "DarkYellow"
-                }
-                Set-GuardTitle "[RVCE RETRY L1 #$consecutiveL1] Waiting for $TargetSsid | Close = Normal"
-                Start-Sleep -Seconds $LoopTickSeconds
-                continue
-            }
-        } else {
-            $consecutiveL1 = 0
-        }
-
-        # --- Layer 1.5: DHCP / IPv4 / Gateway Check (wait briefly after boot/reconnect) ---
-        $ipInfo = Get-IpAndGateway
-        if ([string]::IsNullOrEmpty($ipInfo.ip) -or $ipInfo.ip -like "169.254.*" -or [string]::IsNullOrEmpty($ipInfo.gateway)) {
-            for ($d = 0; $d -lt 4; $d++) {
-                Start-Sleep -Seconds 2
-                $ipInfo = Get-IpAndGateway
-                if (-not [string]::IsNullOrEmpty($ipInfo.ip) -and $ipInfo.ip -notlike "169.254.*" -and -not [string]::IsNullOrEmpty($ipInfo.gateway)) {
-                    break
+                catch
+                {
+                    Console.WriteLine("[" + now.ToString("HH:mm:ss") + "] [" + level + "] " + message);
                 }
             }
         }
-        if ([string]::IsNullOrEmpty($ipInfo.ip) -or $ipInfo.ip -like "169.254.*" -or [string]::IsNullOrEmpty($ipInfo.gateway)) {
-            Write-GuardLog "WARN" "Waiting for valid DHCP IP/Gateway (ip=$($ipInfo.ip), gw=$($ipInfo.gateway))." "Yellow"
-            if (($now - $lastDhcpRenewAt).TotalSeconds -ge $DhcpRenewCooldownS) {
-                & ipconfig /renew "$InterfaceName" 2>&1 | Out-Null
-                $lastDhcpRenewAt = $now
-                $ipInfo = Get-IpAndGateway
-                Write-GuardLog "INFO" "DHCP renew finished (ip=$($ipInfo.ip), gw=$($ipInfo.gateway))." "Cyan"
+
+        private static void SetTitle(string text)
+        {
+            try { Console.Title = text; } catch { }
+        }
+
+        private static void SetKeepAwake(bool enabled)
+        {
+            if (enabled == _keepAwakeOn) return;
+            uint flags = enabled
+                ? (NativeMethods.ES_CONTINUOUS | NativeMethods.ES_SYSTEM_REQUIRED)
+                : NativeMethods.ES_CONTINUOUS;
+            NativeMethods.SetThreadExecutionState(flags);
+            _keepAwakeOn = enabled;
+        }
+
+        public static string ExtractXmlTagValue(string xml, string tagName)
+        {
+            if (string.IsNullOrEmpty(xml) || string.IsNullOrEmpty(tagName)) return "";
+            string open = "<" + tagName;
+            string close = "</" + tagName + ">";
+            int start = xml.IndexOf(open, StringComparison.OrdinalIgnoreCase);
+            if (start < 0) return "";
+            int gt = xml.IndexOf('>', start + open.Length);
+            if (gt < 0) return "";
+            int end = xml.IndexOf(close, gt + 1, StringComparison.OrdinalIgnoreCase);
+            if (end < 0) return "";
+            string inner = xml.Substring(gt + 1, end - gt - 1).Trim();
+            const string cdataStart = "<![CDATA[";
+            const string cdataEnd = "]]>";
+            if (inner.StartsWith(cdataStart, StringComparison.Ordinal) && inner.EndsWith(cdataEnd, StringComparison.Ordinal))
+            {
+                inner = inner.Substring(cdataStart.Length, inner.Length - cdataStart.Length - cdataEnd.Length).Trim();
             }
-            $forceProbeNow = $true
+            return inner;
         }
 
-        # --- Layer 2a: Internet Connectivity Probe ---
-        if ($forceProbeNow -or (($now - $lastProbeAt).TotalSeconds -ge $ProbeEverySeconds)) {
-            $probe = Test-InternetConnectivity
-            $prevProbe = $lastProbeStatus
-            $lastProbeStatus = $probe.status
-            $lastProbeDetail = $probe.detail
-            $lastProbeAt = $now
-            if ($prevProbe -ne $lastProbeStatus -and $prevProbe -ne "INIT") {
-                $pCol = if ($lastProbeStatus -eq "ONLINE") { "Green" } else { "Yellow" }
-                Write-GuardLog "INFO" "Internet state changed: $prevProbe -> $lastProbeStatus ($lastProbeDetail)" $pCol
+        public static string ClassifyAuthMessage(string message)
+        {
+            if (string.IsNullOrWhiteSpace(message)) return "transient";
+            if (TransientAuthRegex.IsMatch(message)) return "transient";
+            if (PermanentAuthRegex.IsMatch(message)) return "permanent";
+            return "transient";
+        }
+
+        public static string HexFromBytes(byte[] data)
+        {
+            char[] c = new char[data.Length * 2];
+            const string hex = "0123456789abcdef";
+            for (int i = 0; i < data.Length; i++)
+            {
+                byte b = data[i];
+                c[i * 2] = hex[b >> 4];
+                c[i * 2 + 1] = hex[b & 0xF];
+            }
+            return new string(c);
+        }
+
+        public static byte[] BytesFromHex(string hex)
+        {
+            string s = hex.Trim();
+            if ((s.Length % 2) != 0) throw new FormatException("Odd hex length");
+            byte[] data = new byte[s.Length / 2];
+            for (int i = 0; i < data.Length; i++)
+                data[i] = Convert.ToByte(s.Substring(i * 2, 2), 16);
+            return data;
+        }
+
+        // Compatible with PowerShell Export-Clixml PSCredential format!
+        public static CredData LoadDpapiCreds(string path)
+        {
+            if (!File.Exists(path)) return null;
+            try
+            {
+                XmlDocument doc = new XmlDocument();
+                doc.XmlResolver = null;
+                doc.Load(path);
+                XmlNamespaceManager ns = new XmlNamespaceManager(doc.NameTable);
+                ns.AddNamespace("p", "http://schemas.microsoft.com/powershell/2004/04");
+                XmlNode userNode = doc.SelectSingleNode("//p:S[@N='UserName']", ns);
+                XmlNode passNode = doc.SelectSingleNode("//p:SS[@N='Password']", ns);
+                if (userNode == null || passNode == null) return null;
+                string user = userNode.InnerText.Trim();
+                string hex = passNode.InnerText.Trim();
+                if (string.IsNullOrEmpty(user) || string.IsNullOrEmpty(hex)) return null;
+                byte[] enc = BytesFromHex(hex);
+                // Sanity decrypt check so corrupted/wrong-user creds.xml is detected immediately
+                byte[] dec = ProtectedData.Unprotect(enc, null, DataProtectionScope.CurrentUser);
+                Array.Clear(dec, 0, dec.Length);
+                return new CredData { UserName = user, ProtectedPassword = enc };
+            }
+            catch (Exception ex)
+            {
+                WriteLog(LogPath, "WARN", "Could not decrypt creds.xml: " + ex.Message, ConsoleColor.Yellow, false);
+                return null;
             }
         }
 
-        # --- Layer 2b: Sophos /live Check (every 120s, < 180s timer) ---
-        if ($forceProbeNow -or (($now - $lastLiveAt).TotalSeconds -ge $LiveEverySeconds) -or $lastProbeStatus -eq "CAPTIVE_PORTAL") {
-            $liveRes = Invoke-SophosLive -BaseUrl $PortalBaseUrl -Username $cred.UserName
-            $lastLiveAck = $liveRes.ack
-            $lastLiveAt = $now
+        public static void SaveDpapiCreds(string path, string userName, byte[] plainUtf16PasswordBytes)
+        {
+            byte[] enc = ProtectedData.Protect(plainUtf16PasswordBytes, null, DataProtectionScope.CurrentUser);
+            string hex = HexFromBytes(enc);
+            string dir = Path.GetDirectoryName(path);
+            if (!string.IsNullOrEmpty(dir)) EnsureAppDir(dir);
+
+            XmlWriterSettings settings = new XmlWriterSettings();
+            settings.Encoding = new UTF8Encoding(false);
+            settings.Indent = true;
+
+            string tmp = path + ".tmp";
+            using (FileStream fs = new FileStream(tmp, FileMode.Create, FileAccess.Write, FileShare.None))
+            using (XmlWriter xw = XmlWriter.Create(fs, settings))
+            {
+                xw.WriteStartElement("Objs", "http://schemas.microsoft.com/powershell/2004/04");
+                xw.WriteAttributeString("Version", "1.1.0.1");
+                xw.WriteStartElement("Obj");
+                xw.WriteAttributeString("RefId", "0");
+                xw.WriteStartElement("TN");
+                xw.WriteAttributeString("RefId", "0");
+                xw.WriteElementString("T", "System.Management.Automation.PSCredential");
+                xw.WriteElementString("T", "System.Object");
+                xw.WriteEndElement();
+                xw.WriteElementString("ToString", "System.Management.Automation.PSCredential");
+                xw.WriteStartElement("Props");
+                xw.WriteStartElement("S");
+                xw.WriteAttributeString("N", "UserName");
+                xw.WriteString(userName);
+                xw.WriteEndElement();
+                xw.WriteStartElement("SS");
+                xw.WriteAttributeString("N", "Password");
+                xw.WriteString(hex);
+                xw.WriteEndElement();
+                xw.WriteEndElement();
+                xw.WriteEndElement();
+                xw.WriteEndElement();
+                xw.Flush();
+            }
+            if (File.Exists(path)) File.Delete(path);
+            File.Move(tmp, path);
+
+            try
+            {
+                string me = WindowsIdentity.GetCurrent().Name;
+                FileSecurity sec = new FileSecurity();
+                sec.SetAccessRuleProtection(true, false);
+                sec.AddAccessRule(new FileSystemAccessRule(me, FileSystemRights.FullControl, AccessControlType.Allow));
+                File.SetAccessControl(path, sec);
+            }
+            catch { }
         }
-        $forceProbeNow = $false
 
-        # --- Layer 2c: Re-Authenticate When Needed ---
-        $needsLogin = (
-            $lastProbeStatus -eq "CAPTIVE_PORTAL" -or
-            $lastLiveAck -eq "nack" -or
-            $lastLiveAck -eq "login_again"
-        )
+        private static string ReadPasswordMasked()
+        {
+            StringBuilder sb = new StringBuilder();
+            while (true)
+            {
+                ConsoleKeyInfo k = Console.ReadKey(true);
+                if (k.Key == ConsoleKey.Enter)
+                {
+                    Console.WriteLine();
+                    break;
+                }
+                if (k.Key == ConsoleKey.Backspace)
+                {
+                    if (sb.Length > 0)
+                    {
+                        sb.Length--;
+                        Console.Write("\b \b");
+                    }
+                }
+                else if (!char.IsControl(k.KeyChar))
+                {
+                    sb.Append(k.KeyChar);
+                    Console.Write('*');
+                }
+            }
+            return sb.ToString();
+        }
 
-        if ($needsLogin) {
-            if ($authLockedOut) {
-                Set-GuardTitle "[RVCE AUTH ERROR] Invalid password - press R | Close = Normal"
-                Write-Host "  Press [R] to re-enter password, or close window (X) to exit." -ForegroundColor Red
-                try {
-                    if ([Console]::KeyAvailable) {
-                        $k = [Console]::ReadKey($true)
-                        if ($k.Key -eq [ConsoleKey]::R) {
-                            $cred = Save-DpapiCredentialsInteractive
-                            $authLockedOut = $false
-                            $consecutiveAuth = 0
-                            $nextRetryAt = [DateTimeOffset]::MinValue
-                            $forceProbeNow = $true
-                            continue
+        private static CredData SaveDpapiCredsInteractive()
+        {
+            EnsureAppDir(AppDir);
+            Console.WriteLine();
+            Console.ForegroundColor = ConsoleColor.Cyan;
+            Console.WriteLine("  --- Sophos Portal Login Setup (Encrypted Locally via Windows DPAPI) ---");
+            Console.ForegroundColor = ConsoleColor.DarkGray;
+            Console.WriteLine("  Saved strictly to: " + CredsPath);
+            Console.WriteLine("  Only your Windows login can decrypt it. Never stored in plaintext.");
+            Console.ResetColor();
+            Console.WriteLine();
+
+            string user = "";
+            while (string.IsNullOrWhiteSpace(user))
+            {
+                Console.Write("  Enter RVCE Sophos Username: ");
+                user = (Console.ReadLine() ?? "").Trim();
+            }
+            string pass = "";
+            while (pass.Length == 0)
+            {
+                Console.Write("  Enter RVCE Sophos Password (hidden): ");
+                pass = ReadPasswordMasked();
+                if (pass.Length == 0)
+                    Console.WriteLine("  Password cannot be empty.");
+            }
+            byte[] plainBytes = Encoding.Unicode.GetBytes(pass);
+            try
+            {
+                SaveDpapiCreds(CredsPath, user, plainBytes);
+            }
+            finally
+            {
+                Array.Clear(plainBytes, 0, plainBytes.Length);
+                pass = null;
+            }
+            Console.ForegroundColor = ConsoleColor.Green;
+            Console.WriteLine("  [OK] Credentials encrypted & saved for " + user + ".");
+            Console.ResetColor();
+            Console.WriteLine();
+            return LoadDpapiCreds(CredsPath);
+        }
+
+        private static bool EnsureWlanHandle()
+        {
+            lock (WlanLock)
+            {
+                if (_wlanHandle != IntPtr.Zero) return true;
+                uint negotiated;
+                IntPtr h;
+                if (NativeMethods.WlanOpenHandle(2, IntPtr.Zero, out negotiated, out h) == 0 && h != IntPtr.Zero)
+                {
+                    _wlanHandle = h;
+                    return true;
+                }
+                return false;
+            }
+        }
+
+        public static void CloseWlanHandle()
+        {
+            lock (WlanLock)
+            {
+                if (_wlanHandle != IntPtr.Zero)
+                {
+                    try { NativeMethods.WlanCloseHandle(_wlanHandle, IntPtr.Zero); } catch { }
+                    _wlanHandle = IntPtr.Zero;
+                }
+            }
+        }
+
+        private static string StateToName(int state)
+        {
+            switch (state)
+            {
+                case NativeMethods.WLAN_STATE_CONNECTED: return "connected";
+                case NativeMethods.WLAN_STATE_DISCONNECTED: return "disconnected";
+                case NativeMethods.WLAN_STATE_ASSOCIATING: return "associating";
+                case NativeMethods.WLAN_STATE_DISCOVERING: return "discovering";
+                case NativeMethods.WLAN_STATE_AUTHENTICATING: return "authenticating";
+                case NativeMethods.WLAN_STATE_NOT_READY: return "not_ready";
+                default: return "state_" + state;
+            }
+        }
+
+        private static string SsidToString(NativeMethods.DOT11_SSID ssid)
+        {
+            if (ssid.ucSSID == null || ssid.uSSIDLength == 0) return "";
+            int len = (int)Math.Min(ssid.uSSIDLength, 32u);
+            return Encoding.UTF8.GetString(ssid.ucSSID, 0, len);
+        }
+
+        public static WlanInfo GetWlanInfo()
+        {
+            WlanInfo info = new WlanInfo();
+            lock (WlanLock)
+            {
+                if (!EnsureWlanHandle()) return info;
+                IntPtr listPtr = IntPtr.Zero;
+                try
+                {
+                    if (NativeMethods.WlanEnumInterfaces(_wlanHandle, IntPtr.Zero, out listPtr) != 0 || listPtr == IntPtr.Zero)
+                        return info;
+                    int count = Marshal.ReadInt32(listPtr, 0);
+                    if (count <= 0) return info;
+
+                    IntPtr itemPtr = IntPtr.Add(listPtr, 8);
+                    NativeMethods.WLAN_INTERFACE_INFO iface = (NativeMethods.WLAN_INTERFACE_INFO)Marshal.PtrToStructure(
+                        itemPtr, typeof(NativeMethods.WLAN_INTERFACE_INFO));
+
+                    info.Present = true;
+                    info.InterfaceGuid = iface.InterfaceGuid;
+                    info.State = iface.isState;
+                    info.StateName = StateToName(iface.isState);
+
+                    if (iface.isState == NativeMethods.WLAN_STATE_CONNECTED)
+                    {
+                        uint dataSize, valType;
+                        IntPtr attrPtr = IntPtr.Zero;
+                        try
+                        {
+                            Guid g = iface.InterfaceGuid;
+                            if (NativeMethods.WlanQueryInterface(
+                                _wlanHandle, ref g, NativeMethods.WLAN_INTF_OPCODE_CURRENT_CONNECTION,
+                                IntPtr.Zero, out dataSize, out attrPtr, out valType) == 0 && attrPtr != IntPtr.Zero)
+                            {
+                                NativeMethods.WLAN_CONNECTION_ATTRIBUTES conn = (NativeMethods.WLAN_CONNECTION_ATTRIBUTES)Marshal.PtrToStructure(
+                                    attrPtr, typeof(NativeMethods.WLAN_CONNECTION_ATTRIBUTES));
+                                info.Ssid = SsidToString(conn.wlanAssociationAttributes.dot11Ssid);
+                                info.Signal = (int)conn.wlanAssociationAttributes.wlanSignalQuality;
+                            }
+                        }
+                        finally
+                        {
+                            if (attrPtr != IntPtr.Zero) NativeMethods.WlanFreeMemory(attrPtr);
+                        }
+
+                        IntPtr chPtr = IntPtr.Zero;
+                        try
+                        {
+                            Guid g = iface.InterfaceGuid;
+                            if (NativeMethods.WlanQueryInterface(
+                                _wlanHandle, ref g, NativeMethods.WLAN_INTF_OPCODE_CHANNEL_NUMBER,
+                                IntPtr.Zero, out dataSize, out chPtr, out valType) == 0 && chPtr != IntPtr.Zero)
+                            {
+                                int ch = Marshal.ReadInt32(chPtr);
+                                info.Band = (ch >= 1 && ch <= 14) ? "2.4 GHz" : (ch >= 32 ? "5/6 GHz" : "");
+                                if (ch >= 32 && ch <= 177) info.Band = "5 GHz";
+                            }
+                        }
+                        finally
+                        {
+                            if (chPtr != IntPtr.Zero) NativeMethods.WlanFreeMemory(chPtr);
                         }
                     }
-                } catch {}
-                Start-Sleep -Seconds 5
-                continue
+                }
+                catch
+                {
+                    // Reset handle if WlanSvc restarted
+                    CloseWlanHandle();
+                }
+                finally
+                {
+                    if (listPtr != IntPtr.Zero) NativeMethods.WlanFreeMemory(listPtr);
+                }
             }
+            return info;
+        }
 
-            if ($now -ge $nextRetryAt) {
-                Set-GuardTitle "[RVCE AUTH...] Logging into Sophos | Close = Normal"
-                Write-GuardLog "INFO" "Re-authenticating Sophos ($lastProbeStatus / live=$lastLiveAck)..." "Cyan"
-                $loginRes = Invoke-SophosLogin -BaseUrl $PortalBaseUrl -Cred $cred
-
-                if ($loginRes.status -eq "LIVE") {
-                    Start-Sleep -Seconds 1
-                    $verify = Test-InternetConnectivity
-                    $lastProbeStatus = $verify.status
-                    $lastProbeDetail = $verify.detail
-                    $lastProbeAt = [DateTimeOffset]::UtcNow
-                    $consecutiveAuth = 0
-                    $nextRetryAt = [DateTimeOffset]::MinValue
-                    $reconnectCount++
-                    Write-GuardLog "INFO" "RECONNECTED #$reconnectCount! Sophos LIVE ($($loginRes.message)) | Internet=$($verify.status)" "Green"
-                } elseif ($loginRes.status -eq "CHALLENGE") {
-                    $nextRetryAt = $now.AddSeconds(120)
-                    Write-GuardLog "WARN" "Sophos requested interactive challenge: $($loginRes.message)" "Yellow"
-                    if (($now - $lastEdgeOpenAt).TotalMinutes -ge 5) {
-                        Open-EdgePortalFallback -BaseUrl $PortalBaseUrl
-                        $lastEdgeOpenAt = $now
-                    }
-                } else {
-                    $kind = Classify-AuthMessage -Message $loginRes.message
-                    if ($kind -eq "permanent") {
-                        $authLockedOut = $true
-                        $consecutiveAuth = 0
-                        try { [Console]::Beep(600, 300) } catch {}
-                        Write-GuardLog "ERROR" "PERMANENT AUTH ERROR: $($loginRes.message). Stopped auto-retry to protect your account! Press [R] to update password." "Red"
-                    } else {
-                        $consecutiveAuth++
-                        $idx = [Math]::Min($consecutiveAuth - 1, $BackoffSeconds.Count - 1)
-                        $delaySec = $BackoffSeconds[$idx]
-                        $nextRetryAt = $now.AddSeconds($delaySec)
-                        Write-GuardLog "WARN" "Transient portal error #$consecutiveAuth ($($loginRes.message)). Retrying in ${delaySec}s..." "Yellow"
+        public static bool IsSsidVisible(Guid ifaceGuid, string targetSsid)
+        {
+            if (ifaceGuid == Guid.Empty) return false;
+            lock (WlanLock)
+            {
+                if (!EnsureWlanHandle()) return false;
+                IntPtr listPtr = IntPtr.Zero;
+                try
+                {
+                    if (NativeMethods.WlanGetAvailableNetworkList(_wlanHandle, ref ifaceGuid, 0, IntPtr.Zero, out listPtr) != 0 || listPtr == IntPtr.Zero)
+                        return false;
+                    int count = Marshal.ReadInt32(listPtr, 0);
+                    int itemSize = Marshal.SizeOf(typeof(NativeMethods.WLAN_AVAILABLE_NETWORK));
+                    for (int i = 0; i < count; i++)
+                    {
+                        IntPtr p = IntPtr.Add(listPtr, 8 + i * itemSize);
+                        NativeMethods.WLAN_AVAILABLE_NETWORK net = (NativeMethods.WLAN_AVAILABLE_NETWORK)Marshal.PtrToStructure(
+                            p, typeof(NativeMethods.WLAN_AVAILABLE_NETWORK));
+                        if (string.Equals(SsidToString(net.dot11Ssid), targetSsid, StringComparison.Ordinal))
+                            return true;
                     }
                 }
-            } else {
-                $waitLeft = [Math]::Ceiling(($nextRetryAt - $now).TotalSeconds)
-                Set-GuardTitle "[RVCE RETRY in ${waitLeft}s] Transient backoff | Close = Normal"
-            }
-        } else {
-            if ($lastProbeStatus -eq "ONLINE") {
-                $consecutiveAuth = 0
-                $nextRetryAt = [DateTimeOffset]::MinValue
-                $uptime = ((Get-Date) - $startTime).ToString("d\.hh\:mm")
-                Set-GuardTitle "[RVCE OK $($wlan.signal)] Up $uptime | Reconnects:$reconnectCount | Close = Normal"
-                if (($now - $lastHeartbeatAt).TotalSeconds -ge 120) {
-                    Write-GuardLog "OK" "RVCE $($wlan.signal) ($($wlan.band)) | IP=$($ipInfo.ip) | $lastProbeDetail | Sophos=$lastLiveAck | Reconnects=$reconnectCount | Up=$uptime" "Green"
-                    $lastHeartbeatAt = $now
+                catch { }
+                finally
+                {
+                    if (listPtr != IntPtr.Zero) NativeMethods.WlanFreeMemory(listPtr);
                 }
-            } else {
-                Set-GuardTitle "[RVCE OFFLINE] Retrying probes... | Close = Normal"
-                Write-GuardLog "WARN" "On '$TargetSsid' ($($wlan.signal)) but internet probe OFFLINE ($lastProbeDetail). Retrying..." "Yellow"
+            }
+            return false;
+        }
+
+        public static bool WlanProfileExists(Guid ifaceGuid, string profileName)
+        {
+            if (ifaceGuid == Guid.Empty) return false;
+            lock (WlanLock)
+            {
+                if (!EnsureWlanHandle()) return false;
+                IntPtr xmlPtr = IntPtr.Zero;
+                try
+                {
+                    uint flags = 0;
+                    uint access;
+                    uint rc = NativeMethods.WlanGetProfile(_wlanHandle, ref ifaceGuid, profileName, IntPtr.Zero, out xmlPtr, ref flags, out access);
+                    return rc == 0;
+                }
+                catch { return false; }
+                finally
+                {
+                    if (xmlPtr != IntPtr.Zero) NativeMethods.WlanFreeMemory(xmlPtr);
+                }
             }
         }
 
-        Start-Sleep -Seconds $LoopTickSeconds
-    }
-} finally {
-    # Immediately restore normal PC sleep behavior & release mutex on ANY exit / Ctrl+C
-    [void][RvceWin32]::SetThreadExecutionState([RvceWin32]::ES_CONTINUOUS)
-    if ($hasHandle) {
-        try { $mutex.ReleaseMutex() } catch {}
-    }
-    $mutex.Dispose()
-}
+        public static bool ConnectWlanProfile(Guid ifaceGuid, string profileName)
+        {
+            if (ifaceGuid != Guid.Empty)
+            {
+                lock (WlanLock)
+                {
+                    if (EnsureWlanHandle())
+                    {
+                        NativeMethods.WLAN_CONNECTION_PARAMETERS cp = new NativeMethods.WLAN_CONNECTION_PARAMETERS();
+                        cp.wlanConnectionMode = 0; // wlan_connection_mode_profile
+                        cp.strProfile = profileName;
+                        cp.pDot11Ssid = IntPtr.Zero;
+                        cp.pDesiredBssidList = IntPtr.Zero;
+                        cp.dot11BssType = 1; // infrastructure
+                        cp.dwFlags = 0;
+                        uint rc = NativeMethods.WlanConnect(_wlanHandle, ref ifaceGuid, ref cp, IntPtr.Zero);
+                        if (rc == 0) return true;
+                    }
+                }
+            }
+            // Rare fallback to netsh.exe only if WlanConnect returned non-zero
+            try
+            {
+                ProcessStartInfo psi = new ProcessStartInfo("netsh", "wlan connect name=\"" + profileName + "\" interface=\"" + InterfaceName + "\"");
+                psi.CreateNoWindow = true;
+                psi.UseShellExecute = false;
+                using (Process p = Process.Start(psi))
+                {
+                    if (p != null) { p.WaitForExit(5000); return p.ExitCode == 0; }
+                }
+            }
+            catch { }
+            return false;
+        }
 
-exit $exitCode
+        public static void RenewDhcp()
+        {
+            try
+            {
+                ProcessStartInfo psi = new ProcessStartInfo("ipconfig", "/renew \"" + InterfaceName + "\"");
+                psi.CreateNoWindow = true;
+                psi.UseShellExecute = false;
+                using (Process p = Process.Start(psi))
+                {
+                    if (p != null) p.WaitForExit(15000);
+                }
+            }
+            catch { }
+        }
+
+        // Zero-leak replacement for PowerShell's leaky Get-NetIPConfiguration!
+        public static IpInfo GetIpAndGateway(string ifaceName)
+        {
+            IpInfo res = new IpInfo();
+            try
+            {
+                NetworkInterface[] nics = NetworkInterface.GetAllNetworkInterfaces();
+                for (int i = 0; i < nics.Length; i++)
+                {
+                    NetworkInterface nic = nics[i];
+                    if (!string.Equals(nic.Name, ifaceName, StringComparison.OrdinalIgnoreCase)) continue;
+                    IPInterfaceProperties props = nic.GetIPProperties();
+                    foreach (UnicastIPAddressInformation ua in props.UnicastAddresses)
+                    {
+                        if (ua.Address != null && ua.Address.AddressFamily == AddressFamily.InterNetwork)
+                        {
+                            res.Ip = ua.Address.ToString();
+                            break;
+                        }
+                    }
+                    foreach (GatewayIPAddressInformation gw in props.GatewayAddresses)
+                    {
+                        if (gw.Address != null && gw.Address.AddressFamily == AddressFamily.InterNetwork)
+                        {
+                            string gs = gw.Address.ToString();
+                            if (gs != "0.0.0.0") { res.Gateway = gs; break; }
+                        }
+                    }
+                    break;
+                }
+            }
+            catch { }
+            return res;
+        }
+
+        private static string ReadStreamCapped(Stream s)
+        {
+            if (s == null) return "";
+            using (StreamReader sr = new StreamReader(s, Encoding.UTF8, true, 1024, false))
+            {
+                char[] buf = new char[1024];
+                StringBuilder sb = new StringBuilder();
+                int total = 0;
+                int n;
+                while ((n = sr.Read(buf, 0, buf.Length)) > 0 && total < MaxHttpBytes)
+                {
+                    int take = Math.Min(n, MaxHttpBytes - total);
+                    sb.Append(buf, 0, take);
+                    total += take;
+                }
+                return sb.ToString();
+            }
+        }
+
+        public static HttpRawResult HttpGet(string url, int timeoutMs)
+        {
+            HttpRawResult res = new HttpRawResult();
+            try
+            {
+                HttpWebRequest req = (HttpWebRequest)WebRequest.Create(url);
+                req.Method = "GET";
+                req.Timeout = timeoutMs;
+                req.ReadWriteTimeout = timeoutMs;
+                req.AllowAutoRedirect = false;
+                req.KeepAlive = false;
+                req.Proxy = null;
+                req.UserAgent = "RVCE-AlwaysOn/2.0";
+                using (HttpWebResponse resp = (HttpWebResponse)req.GetResponse())
+                {
+                    res.Ok = true;
+                    res.StatusCode = (int)resp.StatusCode;
+                    res.Body = (res.StatusCode == 204) ? "" : ReadStreamCapped(resp.GetResponseStream());
+                }
+            }
+            catch (WebException wex)
+            {
+                HttpWebResponse hr = wex.Response as HttpWebResponse;
+                if (hr != null)
+                {
+                    using (hr)
+                    {
+                        res.Ok = true;
+                        res.StatusCode = (int)hr.StatusCode;
+                        res.Body = ReadStreamCapped(hr.GetResponseStream());
+                    }
+                }
+                else
+                {
+                    res.Error = wex.Message;
+                }
+            }
+            catch (Exception ex)
+            {
+                res.Error = ex.Message;
+            }
+            return res;
+        }
+
+        public static ProbeResult TestInternet()
+        {
+            HttpRawResult p1 = HttpGet("http://connectivitycheck.gstatic.com/generate_204", 5000);
+            if (p1.Ok)
+            {
+                if (p1.StatusCode == 204)
+                    return new ProbeResult { Status = "ONLINE", Detail = "gstatic 204 OK" };
+                if (p1.StatusCode == 301 || p1.StatusCode == 302 || p1.StatusCode == 303 || p1.StatusCode == 307 || p1.StatusCode == 308 ||
+                    (p1.StatusCode == 200 && p1.Body.Length > 0))
+                    return new ProbeResult { Status = "CAPTIVE_PORTAL", Detail = "gstatic intercepted (HTTP " + p1.StatusCode + ")" };
+            }
+
+            HttpRawResult p2 = HttpGet("http://www.msftconnecttest.com/connecttest.txt", 5000);
+            if (p2.Ok)
+            {
+                string trimmed = p2.Body.Trim();
+                if (p2.StatusCode == 200 && string.Equals(trimmed, "Microsoft Connect Test", StringComparison.Ordinal))
+                    return new ProbeResult { Status = "ONLINE", Detail = "msftconnecttest OK" };
+                if (p2.StatusCode == 301 || p2.StatusCode == 302 || p2.StatusCode == 303 || p2.StatusCode == 307 || p2.StatusCode == 308 ||
+                    (p2.StatusCode == 200 && !string.Equals(trimmed, "Microsoft Connect Test", StringComparison.Ordinal)))
+                    return new ProbeResult { Status = "CAPTIVE_PORTAL", Detail = "msftconnecttest intercepted (HTTP " + p2.StatusCode + ")" };
+            }
+
+            string err = !string.IsNullOrEmpty(p1.Error) ? p1.Error : p2.Error;
+            return new ProbeResult { Status = "OFFLINE", Detail = "Probes unreachable (" + err + ")" };
+        }
+
+        public static LiveResult SophosLive(string baseUrl, string userName)
+        {
+            string escapedLower = userName.Replace("'", "''").ToLowerInvariant();
+            long ts = (long)(DateTime.UtcNow - new DateTime(1970, 1, 1, 0, 0, 0, DateTimeKind.Utc)).TotalMilliseconds;
+            string url = baseUrl + "/live?mode=192&username=" + Uri.EscapeDataString(escapedLower) + "&a=" + ts + "&producttype=0";
+            HttpRawResult resp = HttpGet(url, 5000);
+            if (!resp.Ok || resp.StatusCode != 200)
+                return new LiveResult { Ok = false, Ack = "error", Message = "HTTP " + resp.StatusCode + " " + resp.Error };
+            return new LiveResult
+            {
+                Ok = true,
+                Ack = ExtractXmlTagValue(resp.Body, "ack").Trim().ToLowerInvariant(),
+                Message = ExtractXmlTagValue(resp.Body, "livemessage").Trim()
+            };
+        }
+
+        public static LoginResult SophosLogin(string baseUrl, CredData cred)
+        {
+            byte[] decBytes = null;
+            byte[] payload = null;
+            try
+            {
+                decBytes = ProtectedData.Unprotect(cred.ProtectedPassword, null, DataProtectionScope.CurrentUser);
+                string plainPass = Encoding.Unicode.GetString(decBytes);
+                string escapedUser = cred.UserName.Replace("'", "''");
+                long ts = (long)(DateTime.UtcNow - new DateTime(1970, 1, 1, 0, 0, 0, DateTimeKind.Utc)).TotalMilliseconds;
+                string body = "mode=191&username=" + Uri.EscapeDataString(escapedUser) +
+                    "&password=" + Uri.EscapeDataString(plainPass) +
+                    "&a=" + ts + "&producttype=0";
+                payload = Encoding.UTF8.GetBytes(body);
+                plainPass = null;
+                body = null;
+
+                HttpWebRequest req = (HttpWebRequest)WebRequest.Create(baseUrl + "/login.xml");
+                req.Method = "POST";
+                req.ContentType = "application/x-www-form-urlencoded";
+                req.ContentLength = payload.Length;
+                req.Timeout = 7000;
+                req.ReadWriteTimeout = 7000;
+                req.KeepAlive = false;
+                req.Proxy = null;
+                using (Stream rs = req.GetRequestStream())
+                {
+                    rs.Write(payload, 0, payload.Length);
+                }
+                string xml;
+                using (HttpWebResponse resp = (HttpWebResponse)req.GetResponse())
+                {
+                    xml = ReadStreamCapped(resp.GetResponseStream());
+                }
+                return new LoginResult
+                {
+                    Ok = true,
+                    Status = ExtractXmlTagValue(xml, "status").Trim().ToUpperInvariant(),
+                    Message = ExtractXmlTagValue(xml, "message").Trim()
+                };
+            }
+            catch (Exception ex)
+            {
+                return new LoginResult { Ok = false, Status = "ERROR", Message = ex.Message };
+            }
+            finally
+            {
+                if (decBytes != null) Array.Clear(decBytes, 0, decBytes.Length);
+                if (payload != null) Array.Clear(payload, 0, payload.Length);
+            }
+        }
+
+        private static void OpenEdgeFallback(string baseUrl)
+        {
+            string p1 = Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.ProgramFilesX86), @"Microsoft\Edge\Application\msedge.exe");
+            string p2 = Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.ProgramFiles), @"Microsoft\Edge\Application\msedge.exe");
+            string edge = File.Exists(p1) ? p1 : (File.Exists(p2) ? p2 : null);
+            if (edge != null)
+            {
+                try
+                {
+                    using (Process.Start(edge, baseUrl + "/httpclient.html")) { }
+                    WriteLog(LogPath, "INFO", "Opened Edge for interactive portal challenge.", ConsoleColor.Yellow, false);
+                }
+                catch { }
+            }
+        }
+
+        private static bool SleepInterruptible(int seconds)
+        {
+            if (_stopRequested) return false;
+            WakeEvent.Reset();
+            return !WakeEvent.WaitOne(seconds * 1000) && !_stopRequested;
+        }
+
+        private static void GetPowerState(out bool onAc, out int batteryPct)
+        {
+            onAc = true;
+            batteryPct = 100;
+            NativeMethods.SYSTEM_POWER_STATUS sps;
+            if (NativeMethods.GetSystemPowerStatus(out sps))
+            {
+                if (sps.ACLineStatus == 0) onAc = false;
+                else if (sps.ACLineStatus == 1) onAc = true;
+                if (sps.BatteryLifePercent <= 100) batteryPct = sps.BatteryLifePercent;
+            }
+        }
+
+        private static void PrintMemoryLine(string tag)
+        {
+            using (Process self = Process.GetCurrentProcess())
+            {
+                self.Refresh();
+                double wsMb = self.WorkingSet64 / 1048576.0;
+                double privMb = self.PrivateMemorySize64 / 1048576.0;
+                double gcMb = GC.GetTotalMemory(false) / 1048576.0;
+                Console.WriteLine(string.Format(
+                    "{0} | WS={1:F1}MB | Private={2:F1}MB | Managed={3:F1}MB | Handles={4} | CPU={5:F2}s",
+                    tag, wsMb, privMb, gcMb, self.HandleCount, self.TotalProcessorTime.TotalSeconds));
+            }
+        }
+
+        public static int Main(string[] args)
+        {
+            ServicePointManager.SecurityProtocol = SecurityProtocolType.Tls12;
+            ServicePointManager.DefaultConnectionLimit = 2;
+            ServicePointManager.MaxServicePointIdleTime = 5000;
+            ServicePointManager.Expect100Continue = false;
+
+            bool isSelfTest = false;
+            bool isStatus = false;
+            bool forceReset = false;
+            int soakCount = 0;
+
+            for (int i = 0; i < args.Length; i++)
+            {
+                string a = args[i];
+                if (a.Equals("--selftest", StringComparison.OrdinalIgnoreCase)) isSelfTest = true;
+                else if (a.Equals("--status", StringComparison.OrdinalIgnoreCase)) isStatus = true;
+                else if (a.Equals("--reset-creds", StringComparison.OrdinalIgnoreCase)) forceReset = true;
+                else if (a.Equals("--soak", StringComparison.OrdinalIgnoreCase))
+                {
+                    soakCount = 200;
+                    if (i + 1 < args.Length)
+                    {
+                        int parsed;
+                        if (int.TryParse(args[i + 1], out parsed) && parsed > 0) { soakCount = parsed; i++; }
+                    }
+                }
+            }
+
+            if (soakCount > 0)
+            {
+                // Warm up once, then measure memory & handle stability across N rapid iterations
+                WlanInfo w0 = GetWlanInfo();
+                IpInfo ip0 = GetIpAndGateway(InterfaceName);
+                IsSsidVisible(w0.InterfaceGuid, TargetSsid);
+                ExtractXmlTagValue("<liverequestresponse><ack><![CDATA[live_off]]></ack></liverequestresponse>", "ack");
+                GC.Collect();
+                GC.WaitForPendingFinalizers();
+                GC.Collect();
+                PrintMemoryLine("SOAK_START (after warmup)");
+                for (int k = 1; k <= soakCount; k++)
+                {
+                    WlanInfo w = GetWlanInfo();
+                    IpInfo ip = GetIpAndGateway(InterfaceName);
+                    bool vis = IsSsidVisible(w.InterfaceGuid, TargetSsid);
+                    string ack = ExtractXmlTagValue("<?xml version='1.0'?><liverequestresponse><ack><![CDATA[live_off]]></ack></liverequestresponse>", "ack");
+                    if (ack != "live_off" || (w.Present && w.State == 1 && ip.Ip == "" && vis == false))
+                    {
+                        // keep variables alive for optimizer
+                        Console.Write("");
+                    }
+                    if (k == soakCount / 2)
+                    {
+                        GC.Collect();
+                        GC.WaitForPendingFinalizers();
+                        GC.Collect();
+                        PrintMemoryLine("SOAK_MID   (" + k + "/" + soakCount + ")");
+                    }
+                }
+                CloseWlanHandle();
+                GC.Collect();
+                GC.WaitForPendingFinalizers();
+                GC.Collect();
+                PrintMemoryLine("SOAK_END   (" + soakCount + "/" + soakCount + ")");
+                return 0;
+            }
+
+            if (isSelfTest || isStatus)
+            {
+                bool qe = NativeMethods.DisableQuickEdit();
+                uint prev = NativeMethods.SetThreadExecutionState(NativeMethods.ES_CONTINUOUS | NativeMethods.ES_SYSTEM_REQUIRED);
+                bool ka = (prev != 0);
+                NativeMethods.SetThreadExecutionState(NativeMethods.ES_CONTINUOUS);
+
+                bool onAc; int pct;
+                GetPowerState(out onAc, out pct);
+                WlanInfo wlan = GetWlanInfo();
+                IpInfo ipInfo = GetIpAndGateway(InterfaceName);
+                ProbeResult probe = TestInternet();
+                LiveResult live = SophosLive(PortalBaseUrl, "__probe_check__");
+                bool profOk = WlanProfileExists(wlan.InterfaceGuid, TargetSsid);
+                bool vis = (wlan.Ssid == TargetSsid) || IsSsidVisible(wlan.InterfaceGuid, TargetSsid);
+                bool credOk = File.Exists(CredsPath);
+                CloseWlanHandle();
+
+                Console.WriteLine("SELFTEST | Engine=NativeCSharp-v2.0 | QuickEditDisabled=" + qe + " | KeepAwakeAPI=" + ka + " | WlanProfileRVCE=" + profOk + " | RvceVisible=" + vis);
+                Console.WriteLine("NETWORK  | State=" + wlan.StateName + " | SSID=" + wlan.Ssid + " | Signal=" + wlan.Signal + "% | Band=" + wlan.Band + " | IP=" + ipInfo.Ip + " | GW=" + ipInfo.Gateway);
+                Console.WriteLine("PROBES   | Internet=" + probe.Status + " (" + probe.Detail + ") | SophosLiveAck=" + live.Ack + " | DpapiCredsSaved=" + credOk + " | Power=" + (onAc ? "AC" : "BAT") + "(" + pct + "%)");
+                PrintMemoryLine("MEMORY  ");
+                return 0;
+            }
+
+            bool createdNew;
+            using (Mutex mutex = new Mutex(false, @"Local\RVCE_AlwaysOn_Bat_Mutex", out createdNew))
+            {
+                bool hasHandle = false;
+                try
+                {
+                    try { hasHandle = mutex.WaitOne(0, false); }
+                    catch (AbandonedMutexException) { hasHandle = true; }
+                    if (!hasHandle)
+                    {
+                        Console.ForegroundColor = ConsoleColor.Yellow;
+                        Console.WriteLine("\n  [!] RVCE Always-On Guard is already running in another black window!");
+                        Console.ForegroundColor = ConsoleColor.Gray;
+                        Console.WriteLine("  Close that window first if you want to restart.");
+                        Console.ResetColor();
+                        return 0;
+                    }
+
+                    _ctrlHandler = delegate(int ctrlType)
+                    {
+                        _stopRequested = true;
+                        WakeEvent.Set();
+                        SetKeepAwake(false);
+                        return false; // allow default shutdown after cleanup
+                    };
+                    NativeMethods.SetConsoleCtrlHandler(_ctrlHandler, true);
+
+                    bool qeDisabled = NativeMethods.DisableQuickEdit();
+                    bool onAcInit; int pctInit;
+                    GetPowerState(out onAcInit, out pctInit);
+                    bool shouldAwake = onAcInit || pctInit >= 20;
+                    SetKeepAwake(shouldAwake);
+
+                    // Wake immediately on Wi-Fi disconnect / IP changes (0% CPU while sleeping!)
+                    _netAvailHandler = delegate(object s, NetworkAvailabilityEventArgs e) { WakeEvent.Set(); };
+                    _netAddrHandler = delegate(object s, EventArgs e) { WakeEvent.Set(); };
+                    NetworkChange.NetworkAvailabilityChanged += _netAvailHandler;
+                    NetworkChange.NetworkAddressChanged += _netAddrHandler;
+
+                    Console.Clear();
+                    Console.ForegroundColor = ConsoleColor.Green;
+                    Console.WriteLine("============================================================================");
+                    Console.WriteLine("     RVCE ALWAYS-ON GUARD v2.0  [NATIVE LOW-RAM / LOW-BATTERY ENGINE]       ");
+                    Console.WriteLine("============================================================================");
+                    Console.ResetColor();
+                    Console.WriteLine("  Target Wi-Fi   : " + TargetSsid + " (" + InterfaceName + ")  |  Portal: " + PortalBaseUrl);
+                    Console.WriteLine("  Power / Awake  : " + (onAcInit ? "AC" : "Battery " + pctInit + "%") + " | Keep-Awake=" + shouldAwake + " (screen can still sleep)");
+                    Console.WriteLine("  QuickEdit Lock : " + qeDisabled + " | WLAN API=Native (0 netsh polling spawns)");
+                    Console.WriteLine("  Log File       : " + LogPath);
+                    Console.ForegroundColor = ConsoleColor.DarkGray;
+                    Console.WriteLine("----------------------------------------------------------------------------");
+                    Console.ForegroundColor = ConsoleColor.Yellow;
+                    Console.WriteLine("  >> CLOSE THIS WINDOW (X or Ctrl+C) ANYTIME TO RETURN TO NORMAL WI-FI <<   ");
+                    Console.ForegroundColor = ConsoleColor.Green;
+                    Console.WriteLine("============================================================================");
+                    Console.ResetColor();
+                    Console.WriteLine();
+
+                    CredData cred = forceReset ? null : LoadDpapiCreds(CredsPath);
+                    if (cred != null)
+                    {
+                        Console.ForegroundColor = ConsoleColor.Cyan;
+                        Console.WriteLine("  Saved DPAPI credentials found for: " + cred.UserName);
+                        Console.ForegroundColor = ConsoleColor.DarkGray;
+                        Console.WriteLine("  Press [R] within 4 seconds to change username/password, or wait to start...");
+                        Console.ResetColor();
+                        DateTime deadline = DateTime.UtcNow.AddSeconds(4);
+                        while (DateTime.UtcNow < deadline && !_stopRequested)
+                        {
+                            try
+                            {
+                                if (Console.KeyAvailable)
+                                {
+                                    ConsoleKeyInfo k = Console.ReadKey(true);
+                                    if (k.Key == ConsoleKey.R)
+                                        cred = SaveDpapiCredsInteractive();
+                                    break;
+                                }
+                            }
+                            catch { break; }
+                            Thread.Sleep(150);
+                        }
+                    }
+                    else
+                    {
+                        cred = SaveDpapiCredsInteractive();
+                    }
+
+                    if (_stopRequested) return 0;
+
+                    WriteLog(LogPath, "INFO", "Guard v2.0 STARTED for '" + cred.UserName + "' -> " + TargetSsid + " (native wlanapi, constant memory).", ConsoleColor.Green, false);
+
+                    DateTime lastProbeAt = DateTime.MinValue;
+                    DateTime lastLiveAt = DateTime.MinValue;
+                    DateTime lastDhcpAt = DateTime.MinValue;
+                    DateTime lastEdgeAt = DateTime.MinValue;
+                    DateTime lastHeartbeatAt = DateTime.MinValue;
+                    DateTime nextRetryAt = DateTime.MinValue;
+                    DateTime startTime = DateTime.Now;
+                    bool prevOnAc = onAcInit;
+                    string lastProbeStatus = "INIT";
+                    string lastProbeDetail = "";
+                    string lastLiveAck = "";
+                    int consecutiveL1 = 0;
+                    int consecutiveAuth = 0;
+                    int reconnectCount = 0;
+                    bool authLockedOut = false;
+                    bool forceProbeNow = true;
+
+                    while (!_stopRequested)
+                    {
+                        DateTime now = DateTime.UtcNow;
+                        bool onAc; int batPct;
+                        GetPowerState(out onAc, out batPct);
+
+                        int tickSec = onAc ? 15 : 30;
+                        int probeEverySec = onAc ? 45 : 90;
+                        int liveEverySec = onAc ? 120 : 150;
+                        int heartbeatEverySec = onAc ? 120 : 300;
+
+                        if (onAc != prevOnAc)
+                        {
+                            prevOnAc = onAc;
+                            WriteLog(LogPath, "INFO", onAc
+                                ? "Power changed: AC connected (15s Wi-Fi / 45s probe / 120s live)."
+                                : "Power changed: BATTERY " + batPct + "% (low-power: 30s Wi-Fi / 90s probe / 150s live).",
+                                ConsoleColor.Cyan, false);
+                        }
+
+                        // Protect laptop from draining to 0% if left unplugged by accident
+                        if (!onAc && batPct <= 15 && _keepAwakeOn)
+                        {
+                            SetKeepAwake(false);
+                            WriteLog(LogPath, "WARN", "Battery low (" + batPct + "% on DC): released Keep-Awake so Windows can sleep safely.", ConsoleColor.Yellow, false);
+                        }
+                        else if ((onAc || batPct >= 20) && !_keepAwakeOn)
+                        {
+                            SetKeepAwake(true);
+                        }
+
+                        WlanInfo wlan = GetWlanInfo();
+                        if (!wlan.Present)
+                        {
+                            SetTitle("[RVCE NO-WIFI] No wireless adapter | Close = Normal");
+                            WriteLog(LogPath, "WARN", "No wireless interface detected (Airplane mode or adapter disabled).", ConsoleColor.Yellow, false);
+                            SleepInterruptible(tickSec);
+                            continue;
+                        }
+
+                        if (wlan.State == NativeMethods.WLAN_STATE_ASSOCIATING ||
+                            wlan.State == NativeMethods.WLAN_STATE_AUTHENTICATING ||
+                            wlan.State == NativeMethods.WLAN_STATE_DISCOVERING)
+                        {
+                            WriteLog(LogPath, "INFO", "Wi-Fi handshake in progress (" + wlan.StateName + "). Waiting...", ConsoleColor.Cyan, false);
+                            for (int w = 0; w < 5 && !_stopRequested; w++)
+                            {
+                                Thread.Sleep(2000);
+                                wlan = GetWlanInfo();
+                                if (wlan.State == NativeMethods.WLAN_STATE_CONNECTED) break;
+                            }
+                        }
+
+                        bool needConnect = false;
+                        if (wlan.State != NativeMethods.WLAN_STATE_CONNECTED)
+                        {
+                            needConnect = true;
+                            WriteLog(LogPath, "WARN", "Wi-Fi disconnected (state=" + wlan.StateName + "). Connecting to '" + TargetSsid + "'...", ConsoleColor.Yellow, false);
+                        }
+                        else if (!string.Equals(wlan.Ssid, TargetSsid, StringComparison.Ordinal))
+                        {
+                            if (IsSsidVisible(wlan.InterfaceGuid, TargetSsid))
+                            {
+                                needConnect = true;
+                                WriteLog(LogPath, "WARN", "On '" + wlan.Ssid + "' while '" + TargetSsid + "' is visible. Switching...", ConsoleColor.Yellow, false);
+                            }
+                            else
+                            {
+                                SetTitle("[RVCE SEARCHING] On '" + wlan.Ssid + "' | Close = Normal");
+                                WriteLog(LogPath, "INFO", "On '" + wlan.Ssid + "'; '" + TargetSsid + "' not in range yet. Retrying in " + tickSec + "s...", ConsoleColor.DarkYellow, false);
+                                SleepInterruptible(tickSec);
+                                continue;
+                            }
+                        }
+
+                        if (needConnect)
+                        {
+                            SetTitle("[RVCE CONNECTING...] " + TargetSsid + " | Close = Normal");
+                            ConnectWlanProfile(wlan.InterfaceGuid, TargetSsid);
+                            bool connected = false;
+                            for (int i = 0; i < 6 && !_stopRequested; i++)
+                            {
+                                Thread.Sleep(2000);
+                                wlan = GetWlanInfo();
+                                if (wlan.State == NativeMethods.WLAN_STATE_CONNECTED &&
+                                    string.Equals(wlan.Ssid, TargetSsid, StringComparison.Ordinal))
+                                {
+                                    connected = true;
+                                    break;
+                                }
+                            }
+                            if (connected)
+                            {
+                                consecutiveL1 = 0;
+                                forceProbeNow = true;
+                                try { NativeMethods.DnsFlushResolverCache(); } catch { }
+                                WriteLog(LogPath, "INFO", "Layer 1 CONNECTED to '" + TargetSsid + "' (" + wlan.Signal + "% " + wlan.Band + "). DNS flushed.", ConsoleColor.Green, false);
+                            }
+                            else
+                            {
+                                consecutiveL1++;
+                                WriteLog(LogPath, "WARN", "Layer 1 connect failed (attempt #" + consecutiveL1 + "). Retrying in " + tickSec + "s.", ConsoleColor.Yellow, false);
+                                if (consecutiveL1 == 4)
+                                    WriteLog(LogPath, "WARN", "Tip: If 802.1X cache expired, click 'RVCE' once in Windows Wi-Fi tray.", ConsoleColor.DarkYellow, false);
+                                SetTitle("[RVCE RETRY L1 #" + consecutiveL1 + "] Waiting | Close = Normal");
+                                SleepInterruptible(tickSec);
+                                continue;
+                            }
+                        }
+                        else
+                        {
+                            consecutiveL1 = 0;
+                        }
+
+                        // Layer 1.5: Zero-leak IPv4 / Gateway check via .NET NetworkInterface
+                        IpInfo ipInfo = GetIpAndGateway(InterfaceName);
+                        if (string.IsNullOrEmpty(ipInfo.Ip) || ipInfo.Ip.StartsWith("169.254.") || string.IsNullOrEmpty(ipInfo.Gateway))
+                        {
+                            for (int d = 0; d < 4 && !_stopRequested; d++)
+                            {
+                                Thread.Sleep(2000);
+                                ipInfo = GetIpAndGateway(InterfaceName);
+                                if (!string.IsNullOrEmpty(ipInfo.Ip) && !ipInfo.Ip.StartsWith("169.254.") && !string.IsNullOrEmpty(ipInfo.Gateway))
+                                    break;
+                            }
+                        }
+                        if (string.IsNullOrEmpty(ipInfo.Ip) || ipInfo.Ip.StartsWith("169.254.") || string.IsNullOrEmpty(ipInfo.Gateway))
+                        {
+                            WriteLog(LogPath, "WARN", "Waiting for valid DHCP IP/GW (ip=" + ipInfo.Ip + ", gw=" + ipInfo.Gateway + ").", ConsoleColor.Yellow, false);
+                            if ((now - lastDhcpAt).TotalSeconds >= 180)
+                            {
+                                RenewDhcp();
+                                lastDhcpAt = now;
+                                ipInfo = GetIpAndGateway(InterfaceName);
+                                WriteLog(LogPath, "INFO", "DHCP renew done (ip=" + ipInfo.Ip + ", gw=" + ipInfo.Gateway + ").", ConsoleColor.Cyan, false);
+                            }
+                            forceProbeNow = true;
+                        }
+
+                        // Layer 2a: Internet Probe
+                        if (forceProbeNow || (now - lastProbeAt).TotalSeconds >= probeEverySec)
+                        {
+                            ProbeResult probe = TestInternet();
+                            string prev = lastProbeStatus;
+                            lastProbeStatus = probe.Status;
+                            lastProbeDetail = probe.Detail;
+                            lastProbeAt = now;
+                            if (prev != "INIT" && prev != lastProbeStatus)
+                            {
+                                WriteLog(LogPath, "INFO", "Internet state changed: " + prev + " -> " + lastProbeStatus + " (" + lastProbeDetail + ")",
+                                    lastProbeStatus == "ONLINE" ? ConsoleColor.Green : ConsoleColor.Yellow, false);
+                            }
+                        }
+
+                        // Layer 2b: Sophos /live
+                        if (forceProbeNow || (now - lastLiveAt).TotalSeconds >= liveEverySec || lastProbeStatus == "CAPTIVE_PORTAL")
+                        {
+                            LiveResult lr = SophosLive(PortalBaseUrl, cred.UserName);
+                            lastLiveAck = lr.Ack;
+                            lastLiveAt = now;
+                        }
+                        forceProbeNow = false;
+
+                        bool needsLogin = (lastProbeStatus == "CAPTIVE_PORTAL" || lastLiveAck == "nack" || lastLiveAck == "login_again");
+                        if (needsLogin)
+                        {
+                            if (authLockedOut)
+                            {
+                                SetTitle("[RVCE AUTH ERROR] Press R | Close = Normal");
+                                try
+                                {
+                                    if (Console.KeyAvailable && Console.ReadKey(true).Key == ConsoleKey.R)
+                                    {
+                                        cred = SaveDpapiCredsInteractive();
+                                        authLockedOut = false;
+                                        consecutiveAuth = 0;
+                                        nextRetryAt = DateTime.MinValue;
+                                        forceProbeNow = true;
+                                        continue;
+                                    }
+                                }
+                                catch { }
+                                SleepInterruptible(5);
+                                continue;
+                            }
+
+                            if (now >= nextRetryAt)
+                            {
+                                SetTitle("[RVCE AUTH...] Logging into Sophos | Close = Normal");
+                                WriteLog(LogPath, "INFO", "Re-authenticating Sophos (" + lastProbeStatus + " / live=" + lastLiveAck + ")...", ConsoleColor.Cyan, false);
+                                LoginResult loginRes = SophosLogin(PortalBaseUrl, cred);
+                                if (loginRes.Status == "LIVE")
+                                {
+                                    Thread.Sleep(1000);
+                                    ProbeResult verify = TestInternet();
+                                    lastProbeStatus = verify.Status;
+                                    lastProbeDetail = verify.Detail;
+                                    lastProbeAt = DateTime.UtcNow;
+                                    consecutiveAuth = 0;
+                                    nextRetryAt = DateTime.MinValue;
+                                    reconnectCount++;
+                                    WriteLog(LogPath, "INFO", "RECONNECTED #" + reconnectCount + "! Sophos LIVE (" + loginRes.Message + ") | Internet=" + verify.Status, ConsoleColor.Green, false);
+                                }
+                                else if (loginRes.Status == "CHALLENGE")
+                                {
+                                    nextRetryAt = now.AddSeconds(120);
+                                    WriteLog(LogPath, "WARN", "Sophos requested interactive challenge: " + loginRes.Message, ConsoleColor.Yellow, false);
+                                    if ((now - lastEdgeAt).TotalMinutes >= 5)
+                                    {
+                                        OpenEdgeFallback(PortalBaseUrl);
+                                        lastEdgeAt = now;
+                                    }
+                                }
+                                else
+                                {
+                                    string kind = ClassifyAuthMessage(loginRes.Message);
+                                    if (kind == "permanent")
+                                    {
+                                        authLockedOut = true;
+                                        consecutiveAuth = 0;
+                                        try { Console.Beep(600, 300); } catch { }
+                                        WriteLog(LogPath, "ERROR", "PERMANENT AUTH ERROR: " + loginRes.Message + ". Stopped retries! Press [R] to update password.", ConsoleColor.Red, false);
+                                    }
+                                    else
+                                    {
+                                        consecutiveAuth++;
+                                        int idx = Math.Min(consecutiveAuth - 1, BackoffSeconds.Length - 1);
+                                        int delay = BackoffSeconds[idx];
+                                        nextRetryAt = now.AddSeconds(delay);
+                                        WriteLog(LogPath, "WARN", "Transient error #" + consecutiveAuth + " (" + loginRes.Message + "). Retry in " + delay + "s...", ConsoleColor.Yellow, false);
+                                    }
+                                }
+                            }
+                            else
+                            {
+                                int waitLeft = (int)Math.Ceiling((nextRetryAt - now).TotalSeconds);
+                                SetTitle("[RVCE RETRY in " + waitLeft + "s] Backoff | Close = Normal");
+                            }
+                        }
+                        else if (lastProbeStatus == "ONLINE")
+                        {
+                            consecutiveAuth = 0;
+                            nextRetryAt = DateTime.MinValue;
+                            TimeSpan up = DateTime.Now - startTime;
+                            string uptime = string.Format("{0}.{1:00}:{2:00}", up.Days, up.Hours, up.Minutes);
+                            double privMb = 0;
+                            using (Process self = Process.GetCurrentProcess()) { self.Refresh(); privMb = self.PrivateMemorySize64 / 1048576.0; }
+                            SetTitle("[RVCE OK " + wlan.Signal + "% | " + privMb.ToString("F0") + "MB] Up " + uptime + " | Close = Normal");
+                            if ((now - lastHeartbeatAt).TotalSeconds >= heartbeatEverySec)
+                            {
+                                WriteLog(LogPath, "OK", "RVCE " + wlan.Signal + "% (" + wlan.Band + ") | IP=" + ipInfo.Ip + " | " + lastProbeDetail + " | Sophos=" + lastLiveAck + " | Reconnects=" + reconnectCount + " | RAM=" + privMb.ToString("F1") + "MB | " + (onAc ? "AC" : "BAT" + batPct + "%") + " | Up=" + uptime, ConsoleColor.Green, false);
+                                lastHeartbeatAt = now;
+                            }
+                        }
+                        else
+                        {
+                            SetTitle("[RVCE OFFLINE] Retrying... | Close = Normal");
+                            WriteLog(LogPath, "WARN", "On '" + TargetSsid + "' (" + wlan.Signal + "%) but internet probe OFFLINE (" + lastProbeDetail + ").", ConsoleColor.Yellow, false);
+                        }
+
+                        SleepInterruptible(tickSec);
+                    }
+                }
+                finally
+                {
+                    if (_netAvailHandler != null) NetworkChange.NetworkAvailabilityChanged -= _netAvailHandler;
+                    if (_netAddrHandler != null) NetworkChange.NetworkAddressChanged -= _netAddrHandler;
+                    SetKeepAwake(false);
+                    CloseWlanHandle();
+                    if (hasHandle) { try { mutex.ReleaseMutex(); } catch { } }
+                }
+            }
+            return 0;
+        }
+    }
+}
+// RVCE_CS_END
