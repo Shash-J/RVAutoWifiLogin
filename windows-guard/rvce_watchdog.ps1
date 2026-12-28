@@ -340,6 +340,9 @@ function Invoke-SophosLogin {
     param([string]$BaseUrl, [System.Management.Automation.PSCredential]$Cred)
     $escapedUser = $Cred.UserName.Replace("'", "''")
     $bstr = [IntPtr]::Zero
+    $reqStream = $null
+    $resp = $null
+    $sr = $null
     try {
         $bstr = [System.Runtime.InteropServices.Marshal]::SecureStringToBSTR($Cred.Password)
         $plainPass = [System.Runtime.InteropServices.Marshal]::PtrToStringAuto($bstr)
@@ -354,15 +357,15 @@ function Invoke-SophosLogin {
         $req.Timeout = 7000
         $req.ReadWriteTimeout = 7000
         $req.KeepAlive = $false
+        $req.Proxy = $null
         $reqStream = $req.GetRequestStream()
         $reqStream.Write($bytes, 0, $bytes.Length)
-        $reqStream.Close()
+        $reqStream.Dispose()
+        $reqStream = $null
 
         $resp = $req.GetResponse()
         $sr = New-Object System.IO.StreamReader($resp.GetResponseStream())
         $xml = $sr.ReadToEnd()
-        $sr.Close()
-        $resp.Close()
 
         $status = (Extract-XmlTagValue -XmlText $xml -TagName "status").Trim().ToUpper()
         $msg = (Extract-XmlTagValue -XmlText $xml -TagName "message").Trim()
@@ -370,6 +373,9 @@ function Invoke-SophosLogin {
     } catch {
         return [pscustomobject]@{ ok = $false; status = "ERROR"; message = $_.Exception.Message }
     } finally {
+        if ($sr) { $sr.Dispose() }
+        if ($resp) { $resp.Dispose() }
+        if ($reqStream) { $reqStream.Dispose() }
         if ($bstr -ne [IntPtr]::Zero) {
             [System.Runtime.InteropServices.Marshal]::ZeroFreeBSTR($bstr)
         }

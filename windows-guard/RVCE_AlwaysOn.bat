@@ -1,9 +1,9 @@
 @echo off
 setlocal
-title RVCE Always-On Guard v2.0 [Low-RAM / Low-Battery Engine]
+title RVCE Always-On Guard v2.0.1 [Low-RAM / Low-Battery Engine]
 color 0A
 
-set "RVCE_VER=2.0.0"
+set "RVCE_VER=2.0.1"
 set "RVCE_DIR=%LOCALAPPDATA%\RVCEAlwaysOn"
 set "RVCE_EXE=%RVCE_DIR%\rvce_guard.exe"
 set "RVCE_VER_FILE=%RVCE_DIR%\rvce_guard.ver"
@@ -19,7 +19,7 @@ if defined CURR_VER if "%CURR_VER%"=="%RVCE_VER%" set "NEED_BUILD=0"
 
 if "%NEED_BUILD%"=="1" (
     echo [BUILD] Compiling lightweight native rvce_guard.exe v%RVCE_VER% ^(one-time, ~1s^)...
-    powershell.exe -NoProfile -ExecutionPolicy Bypass -Command "$ErrorActionPreference='Stop'; $dir=$env:RVCE_DIR; $cs=Join-Path $dir 'rvce_guard.cs'; $exe=$env:RVCE_EXE; $vf=$env:RVCE_VER_FILE; $csc=Join-Path $env:WINDIR 'Microsoft.NET\Framework64\v4.0.30319\csc.exe'; if(-not (Test-Path $csc)){$csc=Join-Path $env:WINDIR 'Microsoft.NET\Framework\v4.0.30319\csc.exe'}; $raw=[IO.File]::ReadAllText($env:RVCE_BAT_PATH,[Text.Encoding]::UTF8); $m1='// RVCE_'+'CS_BEGIN'; $m2='// RVCE_'+'CS_END'; $i1=$raw.IndexOf($m1); $i2=$raw.LastIndexOf($m2); if($i1 -lt 0 -or $i2 -le $i1){throw 'Embedded C# source markers missing'}; $src=$raw.Substring($i1+$m1.Length,$i2-$i1-$m1.Length); [IO.File]::WriteAllText($cs,$src,(New-Object Text.UTF8Encoding($false))); $tmpExe=$exe+'.new'; & $csc /nologo /optimize+ /target:exe /r:System.dll /r:System.Xml.dll /r:System.Security.dll /out:$tmpExe $cs; if($LASTEXITCODE -ne 0){throw 'csc compile failed'}; Remove-Item $cs -Force -ErrorAction SilentlyContinue; Move-Item $tmpExe $exe -Force; [IO.File]::WriteAllText($vf,$env:RVCE_VER,(New-Object Text.ASCIIEncoding))"
+    powershell.exe -NoProfile -ExecutionPolicy Bypass -Command "$ErrorActionPreference='Stop'; $dir=$env:RVCE_DIR; $cs=Join-Path $dir 'rvce_guard.cs'; $exe=$env:RVCE_EXE; $vf=$env:RVCE_VER_FILE; $csc=Join-Path $env:WINDIR 'Microsoft.NET\Framework64\v4.0.30319\csc.exe'; if(-not (Test-Path $csc)){$csc=Join-Path $env:WINDIR 'Microsoft.NET\Framework\v4.0.30319\csc.exe'}; $raw=[IO.File]::ReadAllText($env:RVCE_BAT_PATH,[Text.Encoding]::UTF8); $m1='// RVCE_'+'CS_BEGIN'; $m2='// RVCE_'+'CS_END'; $i1=$raw.IndexOf($m1); $i2=$raw.LastIndexOf($m2); if($i1 -lt 0 -or $i2 -le $i1){throw 'Embedded C# source markers missing'}; $src=$raw.Substring($i1+$m1.Length,$i2-$i1-$m1.Length); [IO.File]::WriteAllText($cs,$src,(New-Object Text.UTF8Encoding($false))); $tmpExe=$exe+'.new'; & $csc /nologo /optimize+ /target:exe /r:System.dll /r:System.Xml.dll /r:System.Security.dll /out:$tmpExe $cs; if($LASTEXITCODE -ne 0){throw 'csc compile failed'}; Remove-Item $cs -Force -ErrorAction SilentlyContinue; try { Move-Item $tmpExe $exe -Force } catch { throw 'Old rvce_guard.exe is still running. Close the old RVCE Always-On black window first, then re-run!' }; [IO.File]::WriteAllText($vf,$env:RVCE_VER,(New-Object Text.ASCIIEncoding))"
     if errorlevel 1 (
         echo [ERROR] Failed to compile rvce_guard.exe. Make sure .NET Framework 4.x is present.
         if /I not "%~1"=="--selftest" if /I not "%~1"=="--status" if /I not "%~1"=="--soak" pause
@@ -73,6 +73,7 @@ namespace RvceAlwaysOn
         public string Ssid = "";
         public int Signal;
         public string Band = "";
+        public bool RadioOff;
     }
 
     public sealed class IpInfo
@@ -118,8 +119,12 @@ namespace RvceAlwaysOn
         public const uint ENABLE_QUICK_EDIT_MODE = 0x0040;
         public const uint ENABLE_EXTENDED_FLAGS = 0x0080;
 
+        public const uint WLAN_INTF_OPCODE_RADIO_STATE = 4;
         public const uint WLAN_INTF_OPCODE_CURRENT_CONNECTION = 7;
         public const uint WLAN_INTF_OPCODE_CHANNEL_NUMBER = 8;
+
+        public const int DOT11_RADIO_STATE_ON = 1;
+        public const int DOT11_RADIO_STATE_OFF = 2;
 
         public const int WLAN_STATE_NOT_READY = 0;
         public const int WLAN_STATE_CONNECTED = 1;
@@ -273,6 +278,14 @@ namespace RvceAlwaysOn
             uint dwFlags,
             IntPtr pReserved,
             out IntPtr ppAvailableNetworkList);
+
+        [DllImport("wlanapi.dll")]
+        public static extern uint WlanScan(
+            IntPtr hClientHandle,
+            ref Guid pInterfaceGuid,
+            IntPtr pDot11Ssid,
+            IntPtr pIeData,
+            IntPtr pReserved);
 
         [DllImport("wlanapi.dll")]
         public static extern uint WlanConnect(
@@ -546,8 +559,8 @@ namespace RvceAlwaysOn
                 xw.WriteEndElement();
                 xw.Flush();
             }
-            if (File.Exists(path)) File.Delete(path);
-            File.Move(tmp, path);
+            if (File.Exists(path)) File.Replace(tmp, path, null);
+            else File.Move(tmp, path);
 
             try
             {
@@ -703,6 +716,45 @@ namespace RvceAlwaysOn
                     info.State = iface.isState;
                     info.StateName = StateToName(iface.isState);
 
+                    // Check software/hardware Wi-Fi radio state (opCode 4 = WLAN_RADIO_STATE)
+                    // Layout: uint dwNumberOfPhys + N * (uint phyIndex, int swState, int hwState)
+                    {
+                        uint rSize, rType;
+                        IntPtr rPtr = IntPtr.Zero;
+                        try
+                        {
+                            Guid g = iface.InterfaceGuid;
+                            if (NativeMethods.WlanQueryInterface(
+                                _wlanHandle, ref g, NativeMethods.WLAN_INTF_OPCODE_RADIO_STATE,
+                                IntPtr.Zero, out rSize, out rPtr, out rType) == 0 && rPtr != IntPtr.Zero && rSize >= 16)
+                            {
+                                uint numPhys = (uint)Marshal.ReadInt32(rPtr, 0);
+                                if (numPhys > 0)
+                                {
+                                    bool anyOn = false;
+                                    int maxPhys = (int)Math.Min(numPhys, 64u);
+                                    for (int pi = 0; pi < maxPhys; pi++)
+                                    {
+                                        int off = 4 + pi * 12;
+                                        if (off + 12 > rSize) break;
+                                        int sw = Marshal.ReadInt32(rPtr, off + 4);
+                                        int hw = Marshal.ReadInt32(rPtr, off + 8);
+                                        if (sw == NativeMethods.DOT11_RADIO_STATE_ON && hw == NativeMethods.DOT11_RADIO_STATE_ON)
+                                        {
+                                            anyOn = true;
+                                            break;
+                                        }
+                                    }
+                                    info.RadioOff = !anyOn;
+                                }
+                            }
+                        }
+                        finally
+                        {
+                            if (rPtr != IntPtr.Zero) NativeMethods.WlanFreeMemory(rPtr);
+                        }
+                    }
+
                     if (iface.isState == NativeMethods.WLAN_STATE_CONNECTED)
                     {
                         uint dataSize, valType;
@@ -734,8 +786,7 @@ namespace RvceAlwaysOn
                                 IntPtr.Zero, out dataSize, out chPtr, out valType) == 0 && chPtr != IntPtr.Zero)
                             {
                                 int ch = Marshal.ReadInt32(chPtr);
-                                info.Band = (ch >= 1 && ch <= 14) ? "2.4 GHz" : (ch >= 32 ? "5/6 GHz" : "");
-                                if (ch >= 32 && ch <= 177) info.Band = "5 GHz";
+                                info.Band = (ch >= 1 && ch <= 14) ? "2.4 GHz" : ((ch >= 32 && ch <= 177) ? "5 GHz" : (ch > 177 ? "6 GHz" : ""));
                             }
                         }
                         finally
@@ -786,6 +837,17 @@ namespace RvceAlwaysOn
                 }
             }
             return false;
+        }
+
+        public static void RequestWlanScan(Guid ifaceGuid)
+        {
+            if (ifaceGuid == Guid.Empty) return;
+            lock (WlanLock)
+            {
+                if (!EnsureWlanHandle()) return;
+                try { NativeMethods.WlanScan(_wlanHandle, ref ifaceGuid, IntPtr.Zero, IntPtr.Zero, IntPtr.Zero); }
+                catch { }
+            }
         }
 
         public static bool WlanProfileExists(Guid ifaceGuid, string profileName)
@@ -861,17 +923,37 @@ namespace RvceAlwaysOn
         }
 
         // Zero-leak replacement for PowerShell's leaky Get-NetIPConfiguration!
-        public static IpInfo GetIpAndGateway(string ifaceName)
+        // Matches exact InterfaceGuid first (rename-safe), falling back to adapter name.
+        public static IpInfo GetIpAndGateway(string ifaceName, Guid ifaceGuid)
         {
             IpInfo res = new IpInfo();
             try
             {
                 NetworkInterface[] nics = NetworkInterface.GetAllNetworkInterfaces();
+                string guidStr = (ifaceGuid != Guid.Empty) ? ("{" + ifaceGuid.ToString() + "}") : "";
+                NetworkInterface match = null;
                 for (int i = 0; i < nics.Length; i++)
                 {
-                    NetworkInterface nic = nics[i];
-                    if (!string.Equals(nic.Name, ifaceName, StringComparison.OrdinalIgnoreCase)) continue;
-                    IPInterfaceProperties props = nic.GetIPProperties();
+                    if (guidStr.Length > 0 && string.Equals(nics[i].Id, guidStr, StringComparison.OrdinalIgnoreCase))
+                    {
+                        match = nics[i];
+                        break;
+                    }
+                }
+                if (match == null)
+                {
+                    for (int i = 0; i < nics.Length; i++)
+                    {
+                        if (string.Equals(nics[i].Name, ifaceName, StringComparison.OrdinalIgnoreCase))
+                        {
+                            match = nics[i];
+                            break;
+                        }
+                    }
+                }
+                if (match != null)
+                {
+                    IPInterfaceProperties props = match.GetIPProperties();
                     foreach (UnicastIPAddressInformation ua in props.UnicastAddresses)
                     {
                         if (ua.Address != null && ua.Address.AddressFamily == AddressFamily.InterNetwork)
@@ -888,11 +970,15 @@ namespace RvceAlwaysOn
                             if (gs != "0.0.0.0") { res.Gateway = gs; break; }
                         }
                     }
-                    break;
                 }
             }
             catch { }
             return res;
+        }
+
+        public static IpInfo GetIpAndGateway(string ifaceName)
+        {
+            return GetIpAndGateway(ifaceName, Guid.Empty);
         }
 
         private static string ReadStreamCapped(Stream s)
@@ -1188,7 +1274,7 @@ namespace RvceAlwaysOn
                 bool credOk = File.Exists(CredsPath);
                 CloseWlanHandle();
 
-                Console.WriteLine("SELFTEST | Engine=NativeCSharp-v2.0 | QuickEditDisabled=" + qe + " | KeepAwakeAPI=" + ka + " | WlanProfileRVCE=" + profOk + " | RvceVisible=" + vis);
+                Console.WriteLine("SELFTEST | Engine=NativeCSharp-v2.0.1 | QuickEditDisabled=" + qe + " | KeepAwakeAPI=" + ka + " | RadioOff=" + wlan.RadioOff + " | WlanProfileRVCE=" + profOk + " | RvceVisible=" + vis);
                 Console.WriteLine("NETWORK  | State=" + wlan.StateName + " | SSID=" + wlan.Ssid + " | Signal=" + wlan.Signal + "% | Band=" + wlan.Band + " | IP=" + ipInfo.Ip + " | GW=" + ipInfo.Gateway);
                 Console.WriteLine("PROBES   | Internet=" + probe.Status + " (" + probe.Detail + ") | SophosLiveAck=" + live.Ack + " | DpapiCredsSaved=" + credOk + " | Power=" + (onAc ? "AC" : "BAT") + "(" + pct + "%)");
                 PrintMemoryLine("MEMORY  ");
@@ -1285,13 +1371,16 @@ namespace RvceAlwaysOn
 
                     if (_stopRequested) return 0;
 
-                    WriteLog(LogPath, "INFO", "Guard v2.0 STARTED for '" + cred.UserName + "' -> " + TargetSsid + " (native wlanapi, constant memory).", ConsoleColor.Green, false);
+                    WriteLog(LogPath, "INFO", "Guard v2.0.1 STARTED for '" + cred.UserName + "' -> " + TargetSsid + " (native wlanapi, constant memory).", ConsoleColor.Green, false);
 
                     DateTime lastProbeAt = DateTime.MinValue;
                     DateTime lastLiveAt = DateTime.MinValue;
                     DateTime lastDhcpAt = DateTime.MinValue;
                     DateTime lastEdgeAt = DateTime.MinValue;
                     DateTime lastHeartbeatAt = DateTime.MinValue;
+                    DateTime lastScanAt = DateTime.MinValue;
+                    DateTime lastWarnAt = DateTime.MinValue;
+                    string lastWarnKey = "";
                     DateTime nextRetryAt = DateTime.MinValue;
                     DateTime startTime = DateTime.Now;
                     bool prevOnAc = onAcInit;
@@ -1303,6 +1392,18 @@ namespace RvceAlwaysOn
                     int reconnectCount = 0;
                     bool authLockedOut = false;
                     bool forceProbeNow = true;
+
+                    Action<string, string, string, ConsoleColor> logThrottled = delegate(string key, string level, string msg, ConsoleColor col)
+                    {
+                        DateTime nowT = DateTime.UtcNow;
+                        int repeatSec = prevOnAc ? 120 : 300;
+                        if (key != lastWarnKey || (nowT - lastWarnAt).TotalSeconds >= repeatSec)
+                        {
+                            WriteLog(LogPath, level, msg, col, false);
+                            lastWarnKey = key;
+                            lastWarnAt = nowT;
+                        }
+                    };
 
                     while (!_stopRequested)
                     {
@@ -1339,7 +1440,15 @@ namespace RvceAlwaysOn
                         if (!wlan.Present)
                         {
                             SetTitle("[RVCE NO-WIFI] No wireless adapter | Close = Normal");
-                            WriteLog(LogPath, "WARN", "No wireless interface detected (Airplane mode or adapter disabled).", ConsoleColor.Yellow, false);
+                            logThrottled("NO_WIFI", "WARN", "No wireless interface detected (adapter disabled).", ConsoleColor.Yellow);
+                            SleepInterruptible(tickSec);
+                            continue;
+                        }
+
+                        if (wlan.RadioOff)
+                        {
+                            SetTitle("[RVCE RADIO OFF] Wi-Fi switch is OFF | Close = Normal");
+                            logThrottled("RADIO_OFF", "WARN", "Wi-Fi radio is OFF (or Airplane mode). Waiting for you to turn it back ON...", ConsoleColor.Yellow);
                             SleepInterruptible(tickSec);
                             continue;
                         }
@@ -1361,19 +1470,29 @@ namespace RvceAlwaysOn
                         if (wlan.State != NativeMethods.WLAN_STATE_CONNECTED)
                         {
                             needConnect = true;
-                            WriteLog(LogPath, "WARN", "Wi-Fi disconnected (state=" + wlan.StateName + "). Connecting to '" + TargetSsid + "'...", ConsoleColor.Yellow, false);
+                            logThrottled("L1_DISC", "WARN", "Wi-Fi disconnected (state=" + wlan.StateName + "). Connecting to '" + TargetSsid + "'...", ConsoleColor.Yellow);
+                            if ((now - lastScanAt).TotalSeconds >= 90)
+                            {
+                                RequestWlanScan(wlan.InterfaceGuid);
+                                lastScanAt = now;
+                            }
                         }
                         else if (!string.Equals(wlan.Ssid, TargetSsid, StringComparison.Ordinal))
                         {
                             if (IsSsidVisible(wlan.InterfaceGuid, TargetSsid))
                             {
                                 needConnect = true;
-                                WriteLog(LogPath, "WARN", "On '" + wlan.Ssid + "' while '" + TargetSsid + "' is visible. Switching...", ConsoleColor.Yellow, false);
+                                logThrottled("L1_SWITCH", "WARN", "On '" + wlan.Ssid + "' while '" + TargetSsid + "' is visible. Switching...", ConsoleColor.Yellow);
                             }
                             else
                             {
+                                if ((now - lastScanAt).TotalSeconds >= 90)
+                                {
+                                    RequestWlanScan(wlan.InterfaceGuid);
+                                    lastScanAt = now;
+                                }
                                 SetTitle("[RVCE SEARCHING] On '" + wlan.Ssid + "' | Close = Normal");
-                                WriteLog(LogPath, "INFO", "On '" + wlan.Ssid + "'; '" + TargetSsid + "' not in range yet. Retrying in " + tickSec + "s...", ConsoleColor.DarkYellow, false);
+                                logThrottled("SEARCHING_" + wlan.Ssid, "INFO", "On '" + wlan.Ssid + "'; '" + TargetSsid + "' not in range yet. Retrying in " + tickSec + "s...", ConsoleColor.DarkYellow);
                                 SleepInterruptible(tickSec);
                                 continue;
                             }
@@ -1398,6 +1517,7 @@ namespace RvceAlwaysOn
                             if (connected)
                             {
                                 consecutiveL1 = 0;
+                                lastWarnKey = "";
                                 forceProbeNow = true;
                                 try { NativeMethods.DnsFlushResolverCache(); } catch { }
                                 WriteLog(LogPath, "INFO", "Layer 1 CONNECTED to '" + TargetSsid + "' (" + wlan.Signal + "% " + wlan.Band + "). DNS flushed.", ConsoleColor.Green, false);
@@ -1405,7 +1525,7 @@ namespace RvceAlwaysOn
                             else
                             {
                                 consecutiveL1++;
-                                WriteLog(LogPath, "WARN", "Layer 1 connect failed (attempt #" + consecutiveL1 + "). Retrying in " + tickSec + "s.", ConsoleColor.Yellow, false);
+                                logThrottled("L1_FAIL", "WARN", "Layer 1 connect failed (attempt #" + consecutiveL1 + "). Retrying in " + tickSec + "s.", ConsoleColor.Yellow);
                                 if (consecutiveL1 == 4)
                                     WriteLog(LogPath, "WARN", "Tip: If 802.1X cache expired, click 'RVCE' once in Windows Wi-Fi tray.", ConsoleColor.DarkYellow, false);
                                 SetTitle("[RVCE RETRY L1 #" + consecutiveL1 + "] Waiting | Close = Normal");
@@ -1418,26 +1538,26 @@ namespace RvceAlwaysOn
                             consecutiveL1 = 0;
                         }
 
-                        // Layer 1.5: Zero-leak IPv4 / Gateway check via .NET NetworkInterface
-                        IpInfo ipInfo = GetIpAndGateway(InterfaceName);
+                        // Layer 1.5: Zero-leak IPv4 / Gateway check via exact InterfaceGuid
+                        IpInfo ipInfo = GetIpAndGateway(InterfaceName, wlan.InterfaceGuid);
                         if (string.IsNullOrEmpty(ipInfo.Ip) || ipInfo.Ip.StartsWith("169.254.") || string.IsNullOrEmpty(ipInfo.Gateway))
                         {
                             for (int d = 0; d < 4 && !_stopRequested; d++)
                             {
                                 Thread.Sleep(2000);
-                                ipInfo = GetIpAndGateway(InterfaceName);
+                                ipInfo = GetIpAndGateway(InterfaceName, wlan.InterfaceGuid);
                                 if (!string.IsNullOrEmpty(ipInfo.Ip) && !ipInfo.Ip.StartsWith("169.254.") && !string.IsNullOrEmpty(ipInfo.Gateway))
                                     break;
                             }
                         }
                         if (string.IsNullOrEmpty(ipInfo.Ip) || ipInfo.Ip.StartsWith("169.254.") || string.IsNullOrEmpty(ipInfo.Gateway))
                         {
-                            WriteLog(LogPath, "WARN", "Waiting for valid DHCP IP/GW (ip=" + ipInfo.Ip + ", gw=" + ipInfo.Gateway + ").", ConsoleColor.Yellow, false);
+                            logThrottled("DHCP_WAIT", "WARN", "Waiting for valid DHCP IP/GW (ip=" + ipInfo.Ip + ", gw=" + ipInfo.Gateway + ").", ConsoleColor.Yellow);
                             if ((now - lastDhcpAt).TotalSeconds >= 180)
                             {
                                 RenewDhcp();
                                 lastDhcpAt = now;
-                                ipInfo = GetIpAndGateway(InterfaceName);
+                                ipInfo = GetIpAndGateway(InterfaceName, wlan.InterfaceGuid);
                                 WriteLog(LogPath, "INFO", "DHCP renew done (ip=" + ipInfo.Ip + ", gw=" + ipInfo.Gateway + ").", ConsoleColor.Cyan, false);
                             }
                             forceProbeNow = true;
@@ -1502,6 +1622,9 @@ namespace RvceAlwaysOn
                                     lastProbeStatus = verify.Status;
                                     lastProbeDetail = verify.Detail;
                                     lastProbeAt = DateTime.UtcNow;
+                                    lastLiveAck = "";         // Bug fix: clear stale nack/login_again to avoid duplicate login 15s later!
+                                    lastLiveAt = DateTime.UtcNow;
+                                    lastWarnKey = "";
                                     consecutiveAuth = 0;
                                     nextRetryAt = DateTime.MinValue;
                                     reconnectCount++;
@@ -1546,6 +1669,7 @@ namespace RvceAlwaysOn
                         else if (lastProbeStatus == "ONLINE")
                         {
                             consecutiveAuth = 0;
+                            lastWarnKey = "";
                             nextRetryAt = DateTime.MinValue;
                             TimeSpan up = DateTime.Now - startTime;
                             string uptime = string.Format("{0}.{1:00}:{2:00}", up.Days, up.Hours, up.Minutes);
@@ -1561,7 +1685,7 @@ namespace RvceAlwaysOn
                         else
                         {
                             SetTitle("[RVCE OFFLINE] Retrying... | Close = Normal");
-                            WriteLog(LogPath, "WARN", "On '" + TargetSsid + "' (" + wlan.Signal + "%) but internet probe OFFLINE (" + lastProbeDetail + ").", ConsoleColor.Yellow, false);
+                            logThrottled("OFFLINE", "WARN", "On '" + TargetSsid + "' (" + wlan.Signal + "%) but internet probe OFFLINE (" + lastProbeDetail + ").", ConsoleColor.Yellow);
                         }
 
                         SleepInterruptible(tickSec);
